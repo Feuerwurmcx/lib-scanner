@@ -5,10 +5,21 @@
 # 2. Der Container "app" startet über den Starter. Der Starter ruft die App
 #    unter strace auf und schreibt den Mitschnitt nach /lsrec/run.
 #
-# WICHTIG: "command" ersetzt den ENTRYPOINT des Images. Tragen Sie den bisherigen
-# ENTRYPOINT des Images anstelle von ORIGINAL-STARTBEFEHL ein (bei mehreren
-# Wörtern jedes Wort als eigenes Listenelement). "args" bleiben unverändert und
-# werden wie bisher an den Startbefehl angehängt.
+# WICHTIG: Sobald "command" gesetzt ist, verwirft Kubernetes den ENTRYPOINT und
+# den CMD des Images. Alles, was die App bisher gestartet hat, muss deshalb
+# anstelle von ORIGINAL-STARTBEFEHL hinter "--" stehen (jedes Wort ein eigenes
+# Listenelement):
+#  (a) Das Deployment setzt schon "command" (und evtl. "args"): den alten
+#      "command" hinter "--" eintragen. "args" bleiben unverändert.
+#  (b) Das Deployment setzt nur "args": den ENTRYPOINT des Images hinter "--"
+#      eintragen. "args" bleiben unverändert.
+#  (c) Das Deployment setzt weder "command" noch "args": ENTRYPOINT und CMD des
+#      Images hinter "--" eintragen, sonst startet die App ohne ihre Argumente.
+#      Beispiel: ENTRYPOINT ["./bin/entrypoint.sh"] und CMD ["SERVER", "ARG"]
+#      ergeben
+#      command: ["python3", "/lsrec/lsrec.py", "run", "--", "./bin/entrypoint.sh", "SERVER", "ARG"]
+#      Nachsehen: "docker inspect IMAGE" (Config.Entrypoint und Config.Cmd) oder
+#      das Dockerfile des Images.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

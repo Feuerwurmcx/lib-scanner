@@ -29,8 +29,11 @@ Das Werkzeug stuft ein, es schließt keine Findings. Die Lücke bleibt im Image.
 - Der Cluster erlaubt `ptrace` im eigenen Container des Pods. Ein
   privilegierter Pod ist nicht nötig.
 - Die Berechtigung für `kubectl exec` im Namespace, in dem gesammelt wird.
-- Das Build-Argument `BASE` des Kits passt zur Distribution des Images der
-  Anwendung, damit `strace` eine kompatible C-Bibliothek findet.
+- Das Kit-Image wird auf einer SUSE-Basis mit `zypper` gebaut (Build-Argument
+  `BASE`, Vorgabe wie im Dockerfile). Es sollte dieselbe Distribution und
+  denselben Service Pack haben wie das Image der Anwendung, damit `strace` eine
+  kompatible C-Bibliothek findet. Andere Distributionen unterstützt Stufe 1
+  nicht.
 - Auf dem Rechner, der `collect` und `report` ausführt: Python 3.8 oder neuer
   und `kubectl`. Das Werkzeug braucht dort keine weiteren Pakete.
 
@@ -57,7 +60,7 @@ Schweregrad und EPSS.
 Alle Namen in Großbuchstaben sind Platzhalter.
 
 **1. Kit-Image bauen** (aus dem Wurzelverzeichnis dieses Repositorys; `BASE`
-passend zum Image der Anwendung wählen) und in Ihre Registry laden:
+eine SUSE-Basis passend zum Image der Anwendung wählen) und in Ihre Registry laden:
 
 ```
 docker build -f kit/Dockerfile --build-arg BASE=BASE-IMAGE -t REGISTRY/lib-scanner-kit:TAG .
@@ -67,8 +70,23 @@ docker push REGISTRY/lib-scanner-kit:TAG
 **2. Patch anwenden.** Das Beispiel-Overlay in `deploy/overlay-example/` macht
 aus einem Deployment ein gemessenes. Es ergänzt das Volume `lsrec`, den
 Init-Container `lsrec-kit` und den Startbefehl des Containers `app`.
-Platzhalter ersetzen, und den bisherigen `ENTRYPOINT` des Images anstelle von
-`ORIGINAL-STARTBEFEHL` eintragen, weil `command` ihn ersetzt. Dann:
+Platzhalter ersetzen. Setzt ein Deployment `command`, verwirft Kubernetes
+`ENTRYPOINT` und `CMD` des Images. Deshalb muss alles, was die App bisher
+gestartet hat, anstelle von `ORIGINAL-STARTBEFEHL` hinter `--` stehen:
+
+- Das Deployment setzt schon `command` (und evtl. `args`): den alten `command`
+  hinter `--` eintragen. `args` bleiben unverändert.
+- Das Deployment setzt nur `args`: den `ENTRYPOINT` des Images hinter `--`
+  eintragen. `args` bleiben unverändert.
+- Das Deployment setzt weder `command` noch `args`: `ENTRYPOINT` und `CMD` des
+  Images hinter `--` eintragen, sonst startet die App ohne ihre Argumente.
+  Beispiel: `ENTRYPOINT ["./bin/entrypoint.sh"]` und `CMD ["SERVER", "ARG"]`
+  ergeben
+  `command: ["python3", "/lsrec/lsrec.py", "run", "--", "./bin/entrypoint.sh", "SERVER", "ARG"]`.
+  Beides steht in `docker inspect IMAGE` (`Config.Entrypoint`, `Config.Cmd`)
+  und im Dockerfile des Images.
+
+Dann:
 
 ```
 kubectl apply -k deploy/overlay-example -n NAMESPACE
