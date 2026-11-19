@@ -176,9 +176,10 @@ def test_execveat_empty_path_uses_fd_path():
     assert ev == [Event(17, "exec", "/usr/bin/ls", True)]
 
 
-def test_execveat_empty_path_without_fd_path_is_skipped():
+def test_execveat_empty_path_without_fd_path_is_unparsed():
     p, ev = feed_all(['17 execveat(5, "", ["ls"], 0x7 /* 1 var */, AT_EMPTY_PATH) = 0'])
     assert ev == []
+    assert p.unparsed == 1
 
 
 def test_path_with_gt_comma_and_return_marker():

@@ -12,7 +12,7 @@ import time
 from typing import Dict, List, Optional, Set
 
 from .recorder import Recorder
-from .straceparse import LineParser
+from .straceparse import Event, LineParser
 
 STRACE_OPTS = [
     "-f", "-z", "--seccomp-bpf", "-y", "-qq", "-s", "4096", "-e", "signal=none",
@@ -70,10 +70,14 @@ def exit_code(status):
 
 
 class _Tracer:
-    def __init__(self, recorder, parser):
-        # type: (Recorder, LineParser) -> None
+    def __init__(self, recorder, parser, start_cwd=None):
+        # type: (Recorder, LineParser, Optional[str]) -> None
         self.rec = recorder
         self.parser = parser
+        # The command starts in the starter's directory. A relative first
+        # command is resolved against it: by the time the recorder could read
+        # /proc/<pid>/cwd, the app may have changed directory.
+        self.start_cwd = start_cwd
         self.buf = b""
         self.noted_lines = 0
         self.noted_unparsed = 0
@@ -186,7 +190,7 @@ class _Tracer:
         try:
             ev = self.parser.feed(raw.decode("utf-8", "surrogateescape"))
             if ev is not None:
-                self.rec.handle(ev)
+                self.rec.handle(self._first_exec(ev))
         except Exception as e:  # a parser bug must not take the app down
             self.parser.unparsed += 1
             log("cannot process trace line: %r" % (e,))
@@ -194,6 +198,16 @@ class _Tracer:
                             self.parser.unparsed - self.noted_unparsed)
         self.noted_lines = self.parser.lines
         self.noted_unparsed = self.parser.unparsed
+
+    def _first_exec(self, ev):
+        # type: (Event) -> Event
+        if (ev.kind != "exec" or ev.resolved or self.start_cwd is None
+                or self.rec.first_exec_pid is not None):
+            return ev
+        joined = os.path.join(self.start_cwd, ev.path)
+        if not os.path.exists(joined):
+            return ev  # the recorder tries /proc/<pid>/cwd and counts a failure
+        return Event(ev.pid, ev.kind, joined, True)
 
     def snapshot(self, **kwargs):
         # type: (...) -> bool
@@ -218,7 +232,11 @@ def _make_fifo(path):
 def run_traced(cmd, out_path, strace, source="app", snapshot_interval=15.0):
     # type: (List[str], str, List[str], str, float) -> int
     """Run ``cmd`` under ``strace``; return its exit code (signal n: 128 + n)."""
-    tracer = _Tracer(Recorder(out_path, source=source), LineParser())
+    try:
+        start_cwd = os.getcwd()  # type: Optional[str]
+    except OSError:
+        start_cwd = None
+    tracer = _Tracer(Recorder(out_path, source=source), LineParser(), start_cwd)
     fifo = out_path + ".fifo"
     handlers = {
         signal.SIGTERM: tracer.on_forward,

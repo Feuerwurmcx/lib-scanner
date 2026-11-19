@@ -281,3 +281,89 @@ def test_lost_tail_survives_further_restarts(tmp_path, proc):
     data = json.load(open(out))
     assert data["health"]["lost_tail"] is True
     assert data["restarts"] == 2
+
+
+# -- /proc/self is the traced process, not the recorder ----------------------
+
+@pytest.mark.parametrize("prefix", ["/proc/self/", "/proc/thread-self/"])
+def test_proc_self_is_resolved_for_the_traced_pid(tmp_path, rec, proc, prefix):
+    binary = tmp_path / "bin" / "app"
+    binary.parent.mkdir()
+    binary.write_bytes(b"\x7fELF")
+    (proc / "7").mkdir()
+    os.symlink(str(binary), str(proc / "7" / "exe"))
+    rec.handle(Event(7, "exec", prefix + "exe", True))
+    rec.snapshot()
+    got = entries(load(rec))
+    assert list(got) == [(os.path.realpath(str(binary)), "exec")]
+
+
+def test_proc_self_is_not_cached_across_pids(tmp_path, rec, proc):
+    for pid, name in ((7, "a"), (8, "b")):
+        target = tmp_path / name
+        target.write_bytes(b"\x7fELF")
+        (proc / str(pid)).mkdir()
+        os.symlink(str(target), str(proc / str(pid) / "exe"))
+        rec.handle(Event(pid, "exec", "/proc/self/exe", True))
+    rec.snapshot()
+    got = entries(load(rec))
+    assert set(got) == {(os.path.realpath(str(tmp_path / n)), "exec") for n in "ab"}
+
+
+# -- pseudo file systems are not recorded --------------------------------------
+
+@pytest.mark.parametrize("path", ["/proc/1/stat", "/sys/kernel/mm/transparent_hugepage/enabled",
+                                  "/dev/null", "/proc", "/dev"])
+def test_open_under_proc_sys_dev_is_skipped(tmp_path, rec, path):
+    for _ in range(3):
+        rec.handle(Event(1, "open", path, True))
+    rec.snapshot()
+    data = load(rec)
+    assert data["events"] == [] and data["health"]["unresolved"] == 0
+    assert rec._cache == {}
+
+
+def test_open_resolving_into_proc_is_skipped_but_exec_is_kept(tmp_path, rec, monkeypatch):
+    real = os.path.realpath
+    monkeypatch.setattr(os.path, "realpath",
+                        lambda p: "/proc/42/fd/pipe:[1]" if p == "/x/link" else real(p))
+    rec.handle(Event(1, "open", "/x/link", True))
+    rec.handle(Event(1, "exec", "/dev/fake-exec", True))
+    monkeypatch.undo()
+    rec.snapshot()
+    assert list(entries(load(rec))) == [("/dev/fake-exec", "exec")]
+
+
+def test_similar_prefixes_are_not_skipped(tmp_path, rec):
+    rec.handle(Event(1, "open", "/procfoo/x", True))
+    rec.handle(Event(1, "open", "/device/y", True))
+    rec.snapshot()
+    assert set(entries(load(rec))) == {("/procfoo/x", "open"), ("/device/y", "open")}
+
+
+# -- relative shebang interpreter ----------------------------------------------
+
+def test_relative_shebang_interpreter_resolved_against_cwd(tmp_path, rec, proc):
+    work = tmp_path / "work"
+    (work / "bin").mkdir(parents=True)
+    (work / "bin" / "sh").write_bytes(b"\x7fELF")
+    script = tmp_path / "run.sh"
+    script.write_text("#!bin/sh\necho hi\n")
+    (proc / "7").mkdir()
+    os.symlink(str(work), str(proc / "7" / "cwd"))
+    rec.handle(Event(7, "exec", str(script), True))
+    rec.snapshot()
+    data = load(rec)
+    assert set(entries(data)) == {(os.path.realpath(str(script)), "exec"),
+                                  (os.path.realpath(str(work / "bin" / "sh")), "exec")}
+    assert data["health"]["unresolved"] == 0
+
+
+def test_unresolvable_relative_shebang_counts_unresolved(tmp_path, rec):
+    script = tmp_path / "run.sh"
+    script.write_text("#!bin/sh\n")
+    rec.handle(Event(99, "exec", str(script), True))  # no /proc entry for 99
+    rec.snapshot()
+    data = load(rec)
+    assert list(entries(data)) == [(os.path.realpath(str(script)), "exec")]
+    assert data["health"]["unresolved"] == 1

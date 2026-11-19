@@ -220,6 +220,8 @@ class LineParser:
         elif path == "" and name == "execveat":
             fdpath = _decoration(args[0])
             if fdpath is None:
+                # a program was started, but we cannot tell which one
+                self.unparsed += 1
                 return None
             return Event(pid, kind, fdpath, True)
         return Event(pid, kind, path, path.startswith("/"))

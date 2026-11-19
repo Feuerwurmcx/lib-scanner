@@ -12,6 +12,13 @@ from .straceparse import Event
 SCHEMA = 1
 MAX_SHEBANG_DEPTH = 4
 _SHEBANG_READ = 256
+_SELF_PREFIXES = ("/proc/self/", "/proc/thread-self/")
+# pseudo file systems: no package lives there; open events are not recorded
+_PSEUDO_ROOTS = ("/proc", "/sys", "/dev")
+
+
+def _pseudo(path: str) -> bool:
+    return any(path == root or path.startswith(root + "/") for root in _PSEUDO_ROOTS)
 
 
 class Recorder:
@@ -127,27 +134,34 @@ class Recorder:
     def handle(self, ev: Event) -> None:
         if ev.kind == "exec" and self.first_exec_pid is None:
             self.first_exec_pid = ev.pid
+        raw = ev.path
         if ev.resolved:
             cwd = None  # type: Optional[str]
+            raw = self._map_self(raw, ev.pid)
         else:
             # cwd can change (chdir, PID reuse): read it on every relative event
-            try:
-                cwd = os.readlink("%s/%d/cwd" % (self._proc, ev.pid))
-            except OSError:
+            cwd = self._cwd(ev.pid)
+            if cwd is None:
                 self._unresolved += 1
                 return
-        ckey = (cwd, ev.path, ev.kind)
+        # /proc/self/... names a different file for every process: never cached
+        cacheable = raw == ev.path
+        ckey = (cwd, raw, ev.kind)
         cached = self._cache.get(ckey)
         if cached is not None:
             for entry in cached:
                 entry["count"] += 1
             return
-        path = self._absolute(ev, cwd)
+        path = self._absolute(raw, cwd)
         if path is None:
             self._unresolved += 1
             return
+        if ev.kind == "open" and _pseudo(path):
+            # no package lives there; not cached, the names are unbounded
+            return
         if os.path.isdir(path):
-            self._cache[ckey] = []
+            if cacheable:
+                self._cache[ckey] = []
             return
         touched = [self._touch(path, ev.kind, ev.pid)]
         if ev.kind == "exec":
@@ -157,18 +171,41 @@ class Recorder:
                 interp = self._shebang(current)
                 if interp is None:
                     break
+                if not interp.startswith("/"):
+                    # the kernel resolves a relative interpreter against the cwd
+                    cacheable = False
+                    interp_cwd = self._cwd(ev.pid)
+                    interp = self._absolute(interp, interp_cwd) if interp_cwd else None
+                    if interp is None:
+                        self._unresolved += 1
+                        break
                 interp = os.path.realpath(interp)
                 if interp in seen:
                     break
                 seen.add(interp)
                 touched.append(self._touch(interp, "exec", ev.pid))
                 current = interp
-        self._cache[ckey] = touched
+        if cacheable:
+            self._cache[ckey] = touched
 
-    def _absolute(self, ev: Event, cwd: Optional[str]) -> Optional[str]:
+    def _cwd(self, pid: int) -> Optional[str]:
+        try:
+            return os.readlink("%s/%d/cwd" % (self._proc, pid))
+        except OSError:
+            return None
+
+    def _map_self(self, path: str, pid: int) -> str:
+        """``/proc/self/…`` of the traced process, not of the recorder."""
+        for prefix in _SELF_PREFIXES:
+            if path.startswith(prefix):
+                return "%s/%d/%s" % (self._proc, pid, path[len(prefix):])
+        return path
+
+    @staticmethod
+    def _absolute(path: str, cwd: Optional[str]) -> Optional[str]:
         if cwd is None:
-            return os.path.realpath(ev.path)
-        joined = os.path.join(cwd, ev.path)
+            return os.path.realpath(path)
+        joined = os.path.join(cwd, path)
         if not os.path.exists(joined):
             return None
         return os.path.realpath(joined)
@@ -202,7 +239,7 @@ class Recorder:
             return None
         if not head.startswith(b"#!"):
             return None
-        line = head[2:].split(b"\n", 1)[0].decode("utf-8", "replace").split()
-        if not line or not line[0].startswith("/"):
+        line = head[2:].split(b"\n", 1)[0].decode("utf-8", "surrogateescape").split()
+        if not line:
             return None
         return line[0]

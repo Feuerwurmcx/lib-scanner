@@ -373,3 +373,18 @@ def test_non_python_command_sees_unchanged_environment(tmp_path, extra):
     assert sorted(traced.stdout.split(b"\0")) == sorted(direct.split(b"\0"))
     if not extra:
         assert b"LC_CTYPE" not in traced.stdout
+
+
+# -- a relative first command is resolved against the starter's directory ----
+
+def test_relative_first_command_resolved_after_chdir(tmp_path, starter):
+    script = tmp_path / "start.sh"
+    script.write_text("#!/bin/sh\ncd /\nsleep 1\n")
+    script.chmod(0o755)
+    # the exec line is written after the app has left its start directory
+    rc, _ = finish(starter(["./start.sh"], strace=fake("--relative-exec", "--delay-exec", 0.5)))
+    assert rc == 0
+    data = observed(tmp_path)
+    assert data["health"]["unresolved"] == 0
+    kinds = {(e["kind"], e["path"]) for e in data["events"]}
+    assert ("exec", os.path.realpath(str(script))) in kinds

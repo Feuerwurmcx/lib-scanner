@@ -19,6 +19,8 @@ Without these switches a CMD killed by signal N is mirrored like real strace
 does it: wait for CMD, then kill itself with N.
   --fail              like a refused ptrace: exit 1 without starting CMD
   --term-marker FILE  write FILE when this process receives SIGTERM (and go on)
+  --relative-exec     write CMD[0] into the exec line as given (relative), like
+                      strace does for a relative command
 """
 import json
 import os
@@ -30,7 +32,8 @@ import time
 
 def parse(argv):
     own = {"argv_out": None, "garbage": False, "unfinished": False, "delay_exec": 0.0,
-           "close_early": False, "kill_self": False, "kill_self_early": False, "fail": False, "term_marker": None}
+           "close_early": False, "kill_self": False, "kill_self_early": False, "fail": False,
+           "term_marker": None, "relative_exec": False}
     i = 0
     while argv[i] != "-f":
         a = argv[i]
@@ -82,7 +85,7 @@ def main():
         env = None
     child = subprocess.Popen(cmd, close_fds=False, env=env)
     pid = child.pid
-    exe = os.path.realpath(shutil.which(cmd[0]) or cmd[0])
+    exe = cmd[0] if own["relative_exec"] else os.path.realpath(shutil.which(cmd[0]) or cmd[0])
     cwd = os.getcwd()
     me = os.path.realpath(__file__)
     if own["kill_self_early"]:
