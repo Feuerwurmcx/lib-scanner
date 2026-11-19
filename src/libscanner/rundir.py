@@ -153,6 +153,9 @@ def _check_inventory(data: dict, label: str, problems: List[str]) -> bool:
         problems.append("%s: 'unreadable' ist keine Liste von Pfaden" % label)
     if len(problems) > start:
         return False
+    if not packages:
+        problems.append("%s enthält keine Pakete; das Inventar hat nicht funktioniert" % label)
+        return False
     for i, pkg in enumerate(packages):
         if (not isinstance(pkg, dict)
                 or not all(isinstance(pkg.get(k), str) for k in ("type", "name", "version", "source"))

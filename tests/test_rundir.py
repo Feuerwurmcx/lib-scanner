@@ -179,3 +179,10 @@ def test_unsafe_pod_names_are_rejected(tmp_path):
     json.dump(data, open(path_of(tmp_path, "lauf.json"), "w"))
     with pytest.raises(InvalidRun):
         load_run(str(tmp_path))
+
+
+def test_empty_inventory_is_invalid(tmp_path):
+    make_run(tmp_path, inv=inventory([]))
+    with pytest.raises(InvalidRun) as exc:
+        load_run(str(tmp_path))
+    assert "keine Pakete" in exc.value.problems[0]
