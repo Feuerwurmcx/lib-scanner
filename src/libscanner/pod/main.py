@@ -10,7 +10,7 @@ import signal
 import struct
 import sys
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .inventory import write_inventory
 from .run import log, run_traced
@@ -112,6 +112,12 @@ def _write_pid(path):
     os.replace(tmp, path)
 
 
+def observation_path(kit_dir):
+    # type: (str) -> str
+    """The observation file ``run`` writes and ``snapshot`` waits for."""
+    return os.path.join(kit_dir, "run", "beobachtet.json")
+
+
 def cmd_run(kit_dir, cmd):
     # type: (str, List[str]) -> int
     run_dir = os.path.join(kit_dir, "run")
@@ -120,7 +126,7 @@ def cmd_run(kit_dir, cmd):
         _write_pid(os.path.join(run_dir, "recorder.pid"))
     except OSError as e:
         log("cannot write recorder.pid: %s" % e)
-    return run_traced(cmd, os.path.join(run_dir, "beobachtet.json"), _strace_or_direct(kit_dir))
+    return run_traced(cmd, observation_path(kit_dir), _strace_or_direct(kit_dir))
 
 
 def _healthy(path):
@@ -164,7 +170,7 @@ def cmd_snapshot(kit_dir):
     except (OSError, ValueError) as e:
         log("cannot read recorder.pid: %s" % e)
         return EXIT_UNHEALTHY
-    out = os.path.join(run_dir, "beobachtet.json")
+    out = observation_path(kit_dir)
     before = _stamp(out)
     try:
         os.kill(pid, signal.SIGUSR1)
@@ -198,25 +204,41 @@ def _after_dashdash(args):
     return args[1:]
 
 
-def main(argv=None, kit_dir=None):
-    # type: (Optional[List[str]], Optional[str]) -> int
-    args = list(sys.argv[1:] if argv is None else argv)
-    kit = kit_dir if kit_dir is not None else default_kit_dir()
+def parse_args(args):
+    # type: (List[str]) -> Optional[Tuple[str, Dict[str, Any]]]
+    """(sub-command, parameters) of an ``lsrec.py`` command line; None if invalid."""
     sub, rest = (args[0], args[1:]) if args else ("", [])
     if sub == "run":
         cmd = _after_dashdash(rest)
         if cmd is not None:
-            return cmd_run(kit, cmd)
+            return "run", {"cmd": cmd}
     elif sub == "probe":
         if len(rest) >= 2 and rest[0] == "--out":
             cmd = _after_dashdash(rest[2:])
             if cmd is not None:
-                return cmd_probe(kit, rest[1], cmd)
+                return "probe", {"out": rest[1], "cmd": cmd}
     elif sub == "snapshot":
         if not rest:
-            return cmd_snapshot(kit)
+            return "snapshot", {}
     elif sub == "inventory":
         if len(rest) == 2 and rest[0] == "--out":
-            return cmd_inventory(rest[1])
-    log(USAGE)
-    return EXIT_USAGE
+            return "inventory", {"out": rest[1]}
+    return None
+
+
+def main(argv=None, kit_dir=None):
+    # type: (Optional[List[str]], Optional[str]) -> int
+    args = list(sys.argv[1:] if argv is None else argv)
+    kit = kit_dir if kit_dir is not None else default_kit_dir()
+    parsed = parse_args(args)
+    if parsed is None:
+        log(USAGE)
+        return EXIT_USAGE
+    sub, params = parsed
+    if sub == "run":
+        return cmd_run(kit, params["cmd"])
+    if sub == "probe":
+        return cmd_probe(kit, params["out"], params["cmd"])
+    if sub == "snapshot":
+        return cmd_snapshot(kit)
+    return cmd_inventory(params["out"])
