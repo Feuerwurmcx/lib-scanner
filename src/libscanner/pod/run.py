@@ -9,7 +9,7 @@ import select
 import signal
 import sys
 import time
-from typing import List, Optional
+from typing import List, Optional, Set
 
 from .recorder import Recorder
 from .straceparse import LineParser
@@ -59,6 +59,10 @@ class _Tracer:
         self.snapshot_requested = False
         self.strace_pid = None  # type: Optional[int]
         self.strace_status = None  # type: Optional[int]
+        # Did the starter itself reap the app (first exec PID)? Then it was an
+        # orphan: strace was gone before the app ended.
+        self.app_reaped = False
+        self._reaped_before_exec = set()  # type: Set[int]
 
     # -- signals -------------------------------------------------------------
 
@@ -97,6 +101,30 @@ class _Tracer:
                 return
             if pid == self.strace_pid:
                 self.strace_status = status
+            elif self.rec.first_exec_pid is None:
+                self._reaped_before_exec.add(pid)
+            elif pid == self.rec.first_exec_pid:
+                self.app_reaped = True
+
+    def app_outlived_strace(self):
+        # type: () -> bool
+        """True unless the app is gone and strace (not the starter) reaped it.
+
+        Real strace reaps its tracee and then kills itself with the tracee's
+        fatal signal; anything else means the app ran on unobserved.
+        """
+        pid = self.rec.first_exec_pid
+        if pid is None:
+            return True
+        if self.app_reaped or pid in self._reaped_before_exec:
+            return True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        return True
 
     # -- trace stream --------------------------------------------------------
 
@@ -247,8 +275,11 @@ def _trace_loop(tracer, fd, snapshot_interval):
     tracer.forward()
     status = tracer.strace_status
     if os.WIFSIGNALED(status):
-        broken = True
-        log("strace was killed by signal %d: measurement broken" % os.WTERMSIG(status))
+        tracer.reap()
+        if tracer.app_outlived_strace():
+            broken = True
+            log("strace was killed by signal %d before the app ended: measurement broken"
+                % os.WTERMSIG(status))
     code = exit_code(status)
     tracer.snapshot(complete=True, strace_exit=code, pipe_broken=broken)
     return code

@@ -90,14 +90,13 @@ def test_returns_exit_code_and_writes_complete_snapshot(tmp_path, starter):
 
 
 def test_command_killed_by_signal_gives_128_plus_n(tmp_path, starter):
+    # strace mirrors the app's fatal signal: the trace is complete, not broken
     rc, _ = finish(starter(app("--kill-self", int(signal.SIGKILL))))
     assert rc == 128 + signal.SIGKILL
     data = observed(tmp_path)
     assert data["complete"] is True
     assert data["health"]["strace_exit"] == 128 + signal.SIGKILL
-    # strace re-raises the command's signal; the starter cannot tell that apart
-    # from strace being killed, so the measurement is marked broken (loud, not silent).
-    assert data["health"]["pipe_broken"] is True
+    assert data["health"]["pipe_broken"] is False
 
 
 def test_strace_command_line_is_exact(tmp_path, starter):
@@ -151,6 +150,22 @@ def test_sigint_is_forwarded_too(tmp_path, starter):
     rc, _ = finish(p)
     # the app has no SIGINT handler: it dies of the forwarded signal
     assert rc == 128 + signal.SIGINT
+    data = observed(tmp_path)
+    assert data["complete"] is True and data["health"]["pipe_broken"] is False
+
+
+def test_unhandled_sigterm_kills_app_without_breaking_measurement(tmp_path, starter):
+    ready = tmp_path / "ready"
+    p = starter(app("--ready", ready, "--until", tmp_path / "never"))
+    wait_for(ready)
+    time.sleep(0.3)
+    p.send_signal(signal.SIGTERM)
+    rc, _ = finish(p)
+    assert rc == 128 + signal.SIGTERM
+    data = observed(tmp_path)
+    assert data["complete"] is True
+    assert data["health"]["strace_exit"] == 128 + signal.SIGTERM
+    assert data["health"]["pipe_broken"] is False
 
 
 def test_signal_before_first_exec_is_forwarded_once_pid_is_known(tmp_path, starter):
@@ -212,12 +227,22 @@ def test_fifo_closed_while_strace_runs_is_pipe_broken(tmp_path, starter):
     assert "lsrec:" in err
 
 
-def test_strace_killed_by_signal_is_pipe_broken(tmp_path, starter):
-    rc, _ = finish(starter(app("--sleep", 0.3), strace=fake("--kill-self")))
+def test_strace_killed_while_app_runs_is_pipe_broken(tmp_path, starter):
+    # strace dies first, the app runs on unobserved (it is an orphan for 3 s)
+    rc, err = finish(starter(app("--sleep", 3), strace=fake("--kill-self")))
     assert rc == 128 + signal.SIGKILL
     data = observed(tmp_path)
     assert data["health"]["pipe_broken"] is True
     assert data["health"]["strace_exit"] == 128 + signal.SIGKILL
+    assert "lsrec:" in err
+
+
+def test_strace_killed_before_any_exec_is_pipe_broken(tmp_path, starter):
+    rc, _ = finish(starter(app("--sleep", 3), strace=fake("--kill-self-early")))
+    assert rc == 128 + signal.SIGKILL
+    data = observed(tmp_path)
+    assert data["health"]["pipe_broken"] is True
+    assert data["events"] == []
 
 
 # -- strace cannot start -----------------------------------------------------

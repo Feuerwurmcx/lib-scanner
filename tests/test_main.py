@@ -193,7 +193,8 @@ def test_probe_healthy_ignores_command_exit_code(tmp_path):
 def test_probe_unhealthy_exits_3(tmp_path, switches):
     kit = make_kit(tmp_path, *switches)
     out = tmp_path / "probe-0.json"
-    rc, _ = finish(lsrec(kit, "probe", "--out", out, "--", *app()))
+    # --sleep: with --kill-self the app must outlive the killed strace
+    rc, _ = finish(lsrec(kit, "probe", "--out", out, "--", *app("--sleep", 3)))
     assert rc == 3
 
 

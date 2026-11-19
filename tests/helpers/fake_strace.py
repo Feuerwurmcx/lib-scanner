@@ -11,7 +11,12 @@ Own switches (before the strace options):
   --unfinished        end the stream with a call that is still unfinished
   --delay-exec SEC    wait SEC seconds before writing the exec line
   --close-early       close the FIFO after the first lines, keep running
-  --kill-self         SIGKILL itself after the first lines (CMD keeps running)
+  --kill-self         SIGKILL itself after the first lines (CMD keeps running:
+                      strace dies first)
+  --kill-self-early   SIGKILL itself before writing any line (no exec seen)
+
+Without these switches a CMD killed by signal N is mirrored like real strace
+does it: wait for CMD, then kill itself with N.
   --fail              like a refused ptrace: exit 1 without starting CMD
   --term-marker FILE  write FILE when this process receives SIGTERM (and go on)
 """
@@ -25,7 +30,7 @@ import time
 
 def parse(argv):
     own = {"argv_out": None, "garbage": False, "unfinished": False, "delay_exec": 0.0,
-           "close_early": False, "kill_self": False, "fail": False, "term_marker": None}
+           "close_early": False, "kill_self": False, "kill_self_early": False, "fail": False, "term_marker": None}
     i = 0
     while argv[i] != "-f":
         a = argv[i]
@@ -73,6 +78,8 @@ def main():
     exe = os.path.realpath(shutil.which(cmd[0]) or cmd[0])
     cwd = os.getcwd()
     me = os.path.realpath(__file__)
+    if own["kill_self_early"]:
+        os.kill(os.getpid(), signal.SIGKILL)
     if own["delay_exec"]:
         time.sleep(own["delay_exec"])
     argv_text = ", ".join(json.dumps(a) for a in cmd)
