@@ -8,6 +8,7 @@ Stdlib only, Python 3.8 compatible (runs inside the pod).
 """
 import json
 import mmap
+import os
 import re
 import struct
 import zlib
@@ -25,7 +26,9 @@ class _Malformed(Exception):
 
 def _read_at(fh, offset, size):
     # type: (object, int, int) -> bytes
-    if offset < 0 or size < 0:
+    if offset < 0 or size < 0 or size > _MAX_SECTION:
+        raise _Malformed()
+    if offset + size > os.fstat(fh.fileno()).st_size:  # type: ignore
         raise _Malformed()
     fh.seek(offset)  # type: ignore
     data = fh.read(size)  # type: ignore
@@ -86,7 +89,7 @@ def _parse_dep_v0(raw):
                 continue
             crates.add((name, version))
         return sorted(crates)
-    except (zlib.error, ValueError, KeyError, TypeError, AttributeError):
+    except (zlib.error, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         raise _Malformed()
 
 
@@ -120,7 +123,9 @@ def crates_in_elf(path):
             raw = _dep_v0(fh)
             if raw is not None:
                 return _parse_dep_v0(raw), "auditable"
-        except (_Malformed, struct.error):
-            pass  # damaged: fall back to the path trace
+        except OSError:
+            raise
+        except Exception:  # noqa: BLE001 - any damage in untrusted bytes: path trace
+            pass
         found = _pathtrace(fh)
     return (found, "pathtrace") if found else ([], "")

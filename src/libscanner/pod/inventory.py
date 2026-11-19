@@ -269,12 +269,18 @@ def build_inventory(roots=("/",), skip=_DEFAULT_SKIP):
     }
 
 
+def _dumps(inventory):
+    # type: (Dict[str, Any]) -> str
+    # ensure_ascii: surrogate-escaped (non-UTF-8) file names must not abort the dump
+    return json.dumps(inventory, ensure_ascii=True)
+
+
 def write_inventory(out_path, roots=("/",), skip=_DEFAULT_SKIP):
     # type: (str, Sequence[str], Sequence[str]) -> Dict[str, Any]
     """Build the inventory and write it atomically to ``out_path`` as JSON."""
     inventory = build_inventory(roots, skip)
     tmp = out_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(inventory, fh, ensure_ascii=False)
+        fh.write(_dumps(inventory))
     os.replace(tmp, out_path)
     return inventory

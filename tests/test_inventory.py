@@ -348,3 +348,13 @@ def test_write_inventory_is_atomic_and_returns_inventory(tmp_path, rpm_ok):
     assert json.loads(out.read_text()) == inv
     assert not os.path.exists(str(out) + ".tmp")
     assert inv["packages"][0]["name"] == "zstd-safe"
+
+
+def test_inventory_with_non_utf8_path_is_written(tmp_path, monkeypatch):
+    odd = b"/x/\xff.so".decode("utf-8", "surrogateescape")
+    pkg = {"type": "rpm", "name": "p", "version": "1", "source": "rpmdb", "files": [odd]}
+    monkeypatch.setattr(inv_mod, "rpm_packages", lambda: ([pkg], True))
+    out = tmp_path / "inventar.json"
+    write_inventory(str(out), roots=[], skip=[])
+    loaded = json.loads(out.read_text())
+    assert loaded["packages"][0]["files"] == [odd]

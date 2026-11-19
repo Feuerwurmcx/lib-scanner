@@ -83,3 +83,29 @@ def test_non_elf64_goes_straight_to_pathtrace(tmp_path):
     p = tmp_path / "x"
     p.write_bytes(b"\x7fELF\x01\x01\x01" + b"\x00" * 40 + PATH_ZSTD + b"\x00")
     assert crates_in_elf(str(p)) == ([("zstd-safe", "8.0.0")], "pathtrace")
+
+
+def _patched(tmp_path, offset, value, fmt="<Q"):
+    p = tmp_path / "x"
+    make_elf(p, dep_v0={"packages": [{"name": "foo", "version": "1.0.0"}]}, strings=[PATH_ZSTD])
+    data = bytearray(p.read_bytes())
+    shoff = struct.unpack_from("<Q", data, 40)[0]
+    struct.pack_into(fmt, data, shoff + offset, value)
+    p.write_bytes(bytes(data))
+    return str(p)
+
+
+def test_oversized_section_size_falls_back(tmp_path):
+    # section 1 (.dep-v0): sh_size at +32 within the header
+    path = _patched(tmp_path, 64 + 32, 2 ** 63 + 5)
+    assert crates_in_elf(path) == ([("zstd-safe", "8.0.0")], "pathtrace")
+
+
+def test_section_beyond_file_falls_back(tmp_path):
+    path = _patched(tmp_path, 64 + 24, 10 ** 6)  # sh_offset beyond the file
+    assert crates_in_elf(path) == ([("zstd-safe", "8.0.0")], "pathtrace")
+
+
+def test_deeply_nested_json_falls_back(tmp_path):
+    make_elf(tmp_path / "x", raw_dep_v0=zlib.compress(b"[" * 200000), strings=[PATH_ZSTD])
+    assert crates_in_elf(str(tmp_path / "x")) == ([("zstd-safe", "8.0.0")], "pathtrace")
