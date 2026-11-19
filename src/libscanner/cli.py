@@ -6,6 +6,7 @@ import os
 import sys
 from typing import List, NoReturn, Optional
 
+from libscanner.collect import CollectError, collect
 from libscanner.findings import fetch_findings, filter_by_tags, load_findings_file
 from libscanner.report import build_report, write_reports
 from libscanner.rundir import InvalidRun, load_run
@@ -46,6 +47,13 @@ def _build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--tag", action="append", default=[], metavar="T")
     rep.add_argument("--coverage-threshold", type=_percent, default=80.0, metavar="ZAHL")
     rep.add_argument("--image-digest", metavar="D")
+    col = sub.add_parser("collect", help="Messdaten aus Pods per kubectl exec einsammeln")
+    col.add_argument("--namespace", required=True, metavar="N")
+    col.add_argument("--selector", required=True, metavar="S")
+    col.add_argument("--container", required=True, metavar="C")
+    col.add_argument("--out", required=True, metavar="DIR")
+    col.add_argument("--kubectl", default="kubectl", metavar="PFAD")
+    col.add_argument("--context", metavar="K")
     return parser
 
 
@@ -91,6 +99,19 @@ def _report(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _collect(args: argparse.Namespace) -> int:
+    try:
+        pods = collect(args.namespace, args.selector, args.container, args.out,
+                       kubectl=[args.kubectl], context=args.context)
+    except (CollectError, OSError) as exc:
+        _err("Fehler: %s" % exc)
+        return EXIT_ERROR
+    for name in pods:
+        print("Pod eingesammelt: %s" % name)
+    print("Lauf-Verzeichnis: %s" % args.out)
+    return EXIT_OK
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_parser()
     try:
@@ -102,6 +123,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if exc.code in (0, None) else EXIT_ERROR
     if args.command == "report":
         return _report(args)
+    if args.command == "collect":
+        return _collect(args)
     return EXIT_ERROR  # pragma: no cover
 
 
