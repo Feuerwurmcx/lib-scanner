@@ -1,6 +1,8 @@
 import os
 import subprocess
 
+import pytest
+
 from libscanner.pod.inventory import pypi_packages, rpm_packages
 
 LIST_OUT = (
@@ -185,3 +187,38 @@ def test_pypi_unreadable_dir_is_skipped(tmp_path):
         assert [p["name"] for p in pypi_packages([str(tmp_path)])] == ["fine"]
     finally:
         os.chmod(str(locked), 0o700)
+
+
+def test_pypi_same_package_in_two_trees_merges_files(tmp_path):
+    make_dist(tmp_path / "a" / "site-packages", "dup", "1.0", ["dup.py"])
+    make_dist(tmp_path / "b" / "site-packages", "dup", "1.0", ["dup.py"])
+    (pkg,) = pypi_packages([str(tmp_path)])
+    paths = [os.path.realpath(str(tmp_path / t / "site-packages" / "dup.py")) for t in "ab"]
+    assert all(p in pkg["files"] for p in paths)
+    assert pkg["files"] == sorted(set(pkg["files"]))
+    assert len(pkg["files"]) == 4  # dup.py + RECORD per tree
+
+
+def test_pypi_reports_unreadable_dir(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root ignores permissions")
+    locked = tmp_path / "locked"
+    make_dist(locked, "hid", "1.0", [])
+    os.chmod(str(locked), 0)
+    try:
+        bad = []
+        assert pypi_packages([str(tmp_path)], unreadable=bad) == []
+        assert str(locked) in bad
+    finally:
+        os.chmod(str(locked), 0o700)
+
+
+def test_pypi_reports_unreadable_metadata_but_not_missing(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root ignores permissions")
+    info = make_dist(tmp_path / "s1", "locked", "1.0", [])
+    os.chmod(str(info / "METADATA"), 0)
+    (tmp_path / "s2" / "none-1.0.dist-info").mkdir(parents=True)
+    bad = []
+    assert pypi_packages([str(tmp_path)], unreadable=bad) == []
+    assert bad == [str(info / "METADATA")]

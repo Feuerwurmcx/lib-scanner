@@ -3,6 +3,7 @@
 Stdlib only, Python 3.8 compatible (runs inside the pod).
 """
 import csv
+import errno
 import os
 import subprocess
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -67,12 +68,15 @@ def rpm_packages(run=subprocess.run):
     return pkgs, True
 
 
-def _read_text(path):
-    # type: (str) -> Optional[str]
+def _read_text(path, unreadable):
+    # type: (str, Optional[List[str]]) -> Optional[str]
+    """File content; None if missing (legitimate) or unreadable (reported)."""
     try:
         with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as fh:
             return fh.read()
-    except OSError:
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTDIR) and unreadable is not None:
+            unreadable.append(path)
         return None
 
 
@@ -93,9 +97,9 @@ def _name_version(text):
     return (name or None), (version or None)
 
 
-def _dist_info(path):
-    # type: (str) -> Optional[Dict[str, Any]]
-    text = _read_text(os.path.join(path, "METADATA"))
+def _dist_info(path, unreadable):
+    # type: (str, Optional[List[str]]) -> Optional[Dict[str, Any]]
+    text = _read_text(os.path.join(path, "METADATA"), unreadable)
     if text is None:
         return None
     name, version = _name_version(text)
@@ -103,7 +107,7 @@ def _dist_info(path):
         return None
     base = os.path.dirname(path)
     files = []  # type: List[str]
-    record = _read_text(os.path.join(path, "RECORD"))
+    record = _read_text(os.path.join(path, "RECORD"), unreadable)
     if record:
         for row in csv.reader(record.splitlines()):
             if row and row[0]:
@@ -111,9 +115,9 @@ def _dist_info(path):
     return _entry("pypi", name, version, "dist-info", files)
 
 
-def _egg_info(path, is_dir):
-    # type: (str, bool) -> Optional[Dict[str, Any]]
-    text = _read_text(os.path.join(path, "PKG-INFO") if is_dir else path)
+def _egg_info(path, is_dir, unreadable):
+    # type: (str, bool, Optional[List[str]]) -> Optional[Dict[str, Any]]
+    text = _read_text(os.path.join(path, "PKG-INFO") if is_dir else path, unreadable)
     if text is None:
         return None
     name, version = _name_version(text)
@@ -121,18 +125,28 @@ def _egg_info(path, is_dir):
         return None
     files = []  # type: List[str]
     if is_dir:
-        listed = _read_text(os.path.join(path, "installed-files.txt"))
+        listed = _read_text(os.path.join(path, "installed-files.txt"), unreadable)
         if listed:
             files = [os.path.join(path, ln) for ln in listed.splitlines() if ln.strip()]
     return _entry("pypi", name, version, "egg-info", files)
 
 
-def pypi_packages(roots, skip=()):
-    # type: (Sequence[str], Sequence[str]) -> List[Dict[str, Any]]
-    """Python packages found via ``*.dist-info`` / ``*.egg-info`` below ``roots``."""
+def pypi_packages(roots, skip=(), unreadable=None):
+    # type: (Sequence[str], Sequence[str], Optional[List[str]]) -> List[Dict[str, Any]]
+    """Python packages found via ``*.dist-info`` / ``*.egg-info`` below ``roots``.
+
+    One entry per (name, version, source); the files of several installations
+    (e.g. two virtualenvs) are merged. If ``unreadable`` is a list, paths that
+    exist but could not be read are appended to it.
+    """
     skipped = {os.path.realpath(s) for s in skip}
     seen = set()  # type: set
     found = {}  # type: Dict[Tuple[str, str, str], Dict[str, Any]]
+
+    def on_error(exc):
+        # type: (OSError) -> None
+        if unreadable is not None:
+            unreadable.append(exc.filename or root)
 
     def handle(path, is_dir):
         real = os.path.realpath(path)
@@ -140,14 +154,19 @@ def pypi_packages(roots, skip=()):
             return
         seen.add(real)
         if path.endswith(".dist-info"):
-            pkg = _dist_info(path) if is_dir else None
+            pkg = _dist_info(path, unreadable) if is_dir else None
         else:
-            pkg = _egg_info(path, is_dir)
+            pkg = _egg_info(path, is_dir, unreadable)
         if pkg is not None:
-            found.setdefault((pkg["name"], pkg["version"], pkg["source"]), pkg)
+            key = (pkg["name"], pkg["version"], pkg["source"])
+            if key in found:
+                merged = set(found[key]["files"]) | set(pkg["files"])
+                found[key]["files"] = sorted(merged)
+            else:
+                found[key] = pkg
 
     for root in roots:
-        for cur, dirs, names in os.walk(root, followlinks=False, onerror=lambda e: None):
+        for cur, dirs, names in os.walk(root, followlinks=False, onerror=on_error):
             keep = []
             for d in dirs:
                 full = os.path.join(cur, d)
