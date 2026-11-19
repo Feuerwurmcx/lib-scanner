@@ -169,7 +169,17 @@ def _markdown(report: dict) -> str:
     return "\n".join(out)
 
 
+REPORT_FILES = ("bericht.json", "bericht.csv", "bericht.md")
+_TMP_SUFFIX = ".tmp"
+
+
+def _write_text(path: str, text: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="", errors="backslashreplace") as fh:
+        fh.write(text)
+
+
 def write_reports(report: dict, out_dir: str) -> None:
+    """Write all three report files, or none: temporary names first, renamed at the end."""
     docs = [
         # ensure_ascii: non-UTF-8 file names (lone surrogates) stay escaped
         ("bericht.json", json.dumps(report, ensure_ascii=True, indent=2) + "\n"),
@@ -177,7 +187,30 @@ def write_reports(report: dict, out_dir: str) -> None:
         ("bericht.md", _markdown(report)),
     ]
     os.makedirs(out_dir, exist_ok=True)
-    for name, text in docs:
-        with open(os.path.join(out_dir, name), "w", encoding="utf-8", newline="",
-                  errors="backslashreplace") as fh:
-            fh.write(text)
+    written = []  # type: List[str]
+    try:
+        for name, text in docs:
+            tmp = os.path.join(out_dir, name + _TMP_SUFFIX)
+            written.append(tmp)
+            _write_text(tmp, text)
+    except BaseException:
+        for tmp in written:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
+    for name, _text in docs:
+        os.replace(os.path.join(out_dir, name + _TMP_SUFFIX), os.path.join(out_dir, name))
+
+
+def remove_reports(out_dir: str) -> List[str]:
+    """Delete stale report files (only the three report names); return the deleted names."""
+    removed = []  # type: List[str]
+    for name in REPORT_FILES:
+        try:
+            os.remove(os.path.join(out_dir, name))
+        except FileNotFoundError:
+            continue
+        removed.append(name)
+    return removed

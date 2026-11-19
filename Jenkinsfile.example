@@ -25,6 +25,10 @@ pipeline {
                     file(credentialsId: params.KUBECONFIG_CREDENTIAL_ID, variable: 'KUBECONFIG'),
                     string(credentialsId: params.DEFECTDOJO_CREDENTIAL_ID, variable: 'DEFECTDOJO_TOKEN')
                 ]) {
+                    // 0. Ergebnisse früherer Builds entfernen: collect verweigert ein
+                    //    vorhandenes lauf/, und ein alter Bericht darf nie archiviert werden.
+                    sh 'rm -rf lauf bericht'
+
                     // 1. Mess-Deployment ausrollen
                     sh 'kubectl apply -k "$OVERLAY_DIR" -n "$NAMESPACE"'
 

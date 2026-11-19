@@ -2,6 +2,8 @@ import csv
 import json
 import os
 
+import pytest
+
 from libscanner.findings import Finding
 from libscanner.report import build_report, write_reports
 from libscanner.rundir import load_run
@@ -170,3 +172,25 @@ def test_no_lifecycle_gap_without_hooks(tmp_path):
     rep = build_report(_run(tmp_path), _judged(), 90, 80, [], 0)
     assert rep["kopf"]["lifecycle_hooks"] == []
     assert not any("Lifecycle" in g for g in rep["kopf"]["luecken"])
+
+
+def test_failed_write_leaves_no_partial_report_set(tmp_path, monkeypatch):
+    import libscanner.report as report_mod
+    rep = build_report(_run(tmp_path / "run"), _judged(), 90, 80, [], 0)
+    out = tmp_path / "out"
+    real = report_mod._write_text
+    calls = []
+
+    def failing(path, text):
+        calls.append(path)
+        if len(calls) == 3:
+            raise OSError(28, "No space left on device")
+        real(path, text)
+
+    monkeypatch.setattr(report_mod, "_write_text", failing)
+    with pytest.raises(OSError):
+        write_reports(rep, str(out))
+    assert os.listdir(out) == []
+    monkeypatch.undo()
+    write_reports(rep, str(out))
+    assert sorted(os.listdir(out)) == ["bericht.csv", "bericht.json", "bericht.md"]

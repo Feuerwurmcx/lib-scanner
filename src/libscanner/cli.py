@@ -8,7 +8,7 @@ from typing import List, NoReturn, Optional
 
 from libscanner.collect import CollectError, collect
 from libscanner.findings import fetch_findings, filter_by_tags, load_findings_file
-from libscanner.report import build_report, write_reports
+from libscanner.report import build_report, remove_reports, write_reports
 from libscanner.rundir import InvalidRun, load_run
 from libscanner.verdict import judge
 
@@ -81,6 +81,14 @@ def _report(args: argparse.Namespace) -> int:
         _err("Der Lauf ist ungültig, es wird kein Bericht geschrieben:")
         for problem in exc.problems:
             _err("  - " + problem)
+        try:
+            removed = remove_reports(args.out)
+        except OSError as rm_exc:
+            _err("Alte Berichtsdateien in %s konnten nicht gelöscht werden: %s"
+                 % (args.out, rm_exc))
+        else:
+            if removed:
+                _err("Alte Berichtsdateien in %s gelöscht: %s" % (args.out, ", ".join(removed)))
         return EXIT_INVALID_RUN
 
     try:

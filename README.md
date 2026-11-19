@@ -154,8 +154,10 @@ verschwänden. Abhängigkeiten zwischen Paketen sind dabei nicht geprüft.
 
 Ist der Mitschnitt abgebrochen, lückenhaft oder leer, fehlt das Inventar, oder
 passen die Pods nicht zusammen (zum Beispiel mehrere Image-Digests), ist der
-Lauf ungültig. `lib-scanner report` schreibt dann keinen Bericht, nennt die
-Gründe auf der Fehlerausgabe und endet mit Exit-Code 2. Ein ungültiger Lauf
+Lauf ungültig. `lib-scanner report` schreibt dann keinen Bericht, löscht
+alte `bericht.json`, `bericht.csv` und `bericht.md` im Verzeichnis von
+`--out` (damit kein veralteter Bericht als Ergebnis gilt), nennt die Gründe
+auf der Fehlerausgabe und endet mit Exit-Code 2. Ein ungültiger Lauf
 darf nie Urteile liefern, denn fehlende Daten dürfen nicht wie „nichts
 beobachtet" aussehen.
 

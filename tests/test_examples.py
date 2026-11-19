@@ -178,3 +178,10 @@ def test_readme_names_the_five_verdicts_and_the_report_files():
     for word in ("geladen", "nur_gelesen", "nicht_zuordenbar", "nie_angefasst",
                  "nicht_im_image", "bericht.json", "bericht.csv", "bericht.md", "Grenzen"):
         assert word in text, word
+
+
+def test_jenkinsfile_starts_with_clean_run_and_report_dirs():
+    text = _jenkins()
+    clean = text.find("rm -rf lauf bericht")
+    assert clean != -1
+    assert clean < text.find("kubectl apply") < text.find("lib-scanner collect")

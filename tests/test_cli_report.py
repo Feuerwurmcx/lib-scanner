@@ -100,3 +100,24 @@ def test_cli_image_digest_selection(tmp_path):
     make_run(tmp_path / "run", pods=("web-1",), digest="sha256:aaaa")
     assert main(_args(tmp_path / "run", tmp_path / "out", "--image-digest", "sha256:zzzz")) == 2
     assert main(_args(tmp_path / "run", tmp_path / "out", "--image-digest", "sha256:aaaa")) == 0
+
+
+def test_cli_invalid_run_deletes_stale_reports_only(tmp_path, capsys):
+    make_run(tmp_path / "run")
+    os.remove(path_of(tmp_path / "run", "pods", "web-1", "beobachtet.json"))
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ("bericht.json", "bericht.csv", "bericht.md", "notizen.txt"):
+        (out / name).write_text("alt", encoding="utf-8")
+    assert main(_args(tmp_path / "run", out)) == 2
+    assert sorted(os.listdir(out)) == ["notizen.txt"]
+    err = capsys.readouterr().err
+    assert "bericht.json" in err and "gelöscht" in err
+
+
+def test_cli_invalid_run_without_old_reports_says_nothing_about_deleting(tmp_path, capsys):
+    make_run(tmp_path / "run")
+    os.remove(path_of(tmp_path / "run", "pods", "web-1", "beobachtet.json"))
+    (tmp_path / "out").mkdir()
+    assert main(_args(tmp_path / "run", tmp_path / "out")) == 2
+    assert "gelöscht" not in capsys.readouterr().err
