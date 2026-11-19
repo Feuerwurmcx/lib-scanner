@@ -332,3 +332,44 @@ def test_command_sees_same_environment_cwd_and_fds(tmp_path):
     assert b["cwd"] == a["cwd"]
     assert b["fds"] == a["fds"]
     assert w in b["fds"]
+
+
+# -- the app gets the environment the starter was started with ---------------
+
+def test_initial_environ_reads_nul_separated_entries(tmp_path):
+    from libscanner.pod.run import initial_environ
+    f = tmp_path / "environ"
+    f.write_bytes(b"A=1\0B=x=y\0EMPTY=\0no-equals-sign\0=nokey\0P=\xff\xfe\0")
+    assert initial_environ(str(f)) == {b"A": b"1", b"B": b"x=y", b"EMPTY": b"",
+                                       b"P": b"\xff\xfe"}
+
+
+def test_initial_environ_falls_back_to_os_environ(tmp_path):
+    from libscanner.pod.run import initial_environ
+    assert initial_environ(str(tmp_path / "missing")) == dict(os.environb)
+
+
+ENV_CASES = [
+    pytest.param({"LSREC_TEST_MARKER": "x y"}, id="inherited"),
+    # no locale at all: CPython coerces its own environ (LC_CTYPE=C.UTF-8),
+    # the app must not see that; needs /proc/self/environ to be readable
+    pytest.param({}, id="empty", marks=pytest.mark.skipif(
+        not os.path.exists("/proc/self/environ"), reason="needs /proc/self/environ (Linux)")),
+]
+
+
+@pytest.mark.parametrize("extra", ENV_CASES)
+def test_non_python_command_sees_unchanged_environment(tmp_path, extra):
+    env_bin = subprocess.run(["sh", "-c", "command -v env"], stdout=subprocess.PIPE,
+                             universal_newlines=True, check=True, timeout=TIMEOUT).stdout.strip()
+    base = dict(os.environ, **extra) if extra else {}
+    cmd = [env_bin, "-0"]
+    direct = subprocess.run(cmd, env=base, cwd=str(tmp_path), stdout=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL, timeout=TIMEOUT, check=True).stdout
+    cfg = {"cmd": cmd, "out": str(tmp_path / "beobachtet.json"), "strace": fake()}
+    traced = subprocess.run([sys.executable, STARTER, json.dumps(cfg)], env=base, cwd=str(tmp_path),
+                            stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    assert traced.returncode == 0
+    assert sorted(traced.stdout.split(b"\0")) == sorted(direct.split(b"\0"))
+    if not extra:
+        assert b"LC_CTYPE" not in traced.stdout

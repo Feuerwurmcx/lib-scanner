@@ -32,4 +32,6 @@ FROM ${BASE}
 COPY --from=build /kit /kit
 RUN LD_LIBRARY_PATH=/kit/lib /kit/bin/strace -V
 USER 65534
-CMD ["cp", "-a", "/kit/.", "/lsrec/"]
+# cp -R without -a/-p: preserving attributes would also set the mode and times
+# of the (root-owned) target directory, which uid 65534 may not do.
+CMD ["cp", "-R", "/kit/.", "/lsrec/"]

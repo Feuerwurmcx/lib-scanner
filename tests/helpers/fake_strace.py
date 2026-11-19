@@ -73,7 +73,14 @@ def main():
         sys.exit(1)
 
     import subprocess
-    child = subprocess.Popen(cmd, close_fds=False)
+    # like real strace: CMD gets the environment strace was started with, not
+    # this interpreter's (possibly locale-coerced) os.environ
+    try:
+        with open("/proc/self/environ", "rb") as f:
+            env = dict(e.split(b"=", 1) for e in f.read().split(b"\0") if b"=" in e)
+    except OSError:
+        env = None
+    child = subprocess.Popen(cmd, close_fds=False, env=env)
     pid = child.pid
     exe = os.path.realpath(shutil.which(cmd[0]) or cmd[0])
     cwd = os.getcwd()

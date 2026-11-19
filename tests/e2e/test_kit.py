@@ -1,6 +1,8 @@
 """The measurement kit in a restricted container (non-root, no capabilities,
 read-only root filesystem, no-new-privileges)."""
 import json
+import os
+import re
 import subprocess
 
 import pytest
@@ -9,8 +11,11 @@ from helpers.docker import TIMEOUT, docker, docker_exit_code, restricted_run_arg
 
 pytestmark = pytest.mark.e2e
 
-DUMP_ENV = ("import json, os; json.dump({'env': dict(os.environ), 'cwd': os.getcwd(), "
-            "'fds': sorted(os.listdir('/proc/self/fd'))}, open('/lsrec/run/env.json', 'w'))")
+# Non-Python dump: a Python dumper would coerce its own environment (PEP 538)
+# and hide exactly the change these tests look for.
+DUMP_ENV = ("env -0 > /lsrec/run/env.bin; pwd > /lsrec/run/cwd.txt; "
+            "ls /proc/$$/fd > /lsrec/run/fds.txt")
+NO_LOCALE = ["env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin"]
 
 
 def test_records_exec_and_libs(app_image, run_in_kit, tmp_path):
@@ -19,7 +24,8 @@ def test_records_exec_and_libs(app_image, run_in_kit, tmp_path):
     assert rc == 0 and data["complete"] is True
     assert data["health"] == {**data["health"], "unparsed": 0, "unresolved": 0, "pipe_broken": False, "strace_exit": 0}
     paths = {e["path"] for e in data["events"]}
-    assert any(p.endswith("libsqlite3.so.0") for p in paths)
+    # paths are realpath'd: the real file behind the soname link (libsqlite3.so.0.8.6)
+    assert any(re.match(r"libsqlite3\.so\.0(\.|$)", os.path.basename(p)) for p in paths)
     assert any(e["kind"] == "exec" and "python3" in e["path"] for e in data["events"])
 
 
@@ -37,19 +43,55 @@ def test_sigterm_reaches_app_and_run_completes(app_image, run_in_kit, tmp_path):
     assert docker_exit_code(cid) == 0
 
 
+def _dump(run_dir):
+    env = dict(e.split(b"=", 1) for e in (run_dir / "env.bin").read_bytes().split(b"\0") if b"=" in e)
+    env.pop(b"HOSTNAME", None)  # docker sets it to the (different) container id
+    result = {"env": env, "cwd": (run_dir / "cwd.txt").read_text(), "fds": (run_dir / "fds.txt").read_text()}
+    for name in ("env.bin", "cwd.txt", "fds.txt"):
+        (run_dir / name).unlink()
+    return result
+
+
 def test_app_environment_is_untouched(app_image, run_in_kit, tmp_path):
-    # Befehl schreibt os.environ und sorted(os.listdir('/proc/self/fd')) nach /lsrec/run/env.json,
-    # einmal mit "run --", einmal direkt ohne lsrec gestartet → Umgebung, Arbeitsverzeichnis und fd-Liste identisch
-    assert run_in_kit(app_image, ["run", "--", "python3", "-c", DUMP_ENV], tmp_path) == 0
-    traced = json.loads((tmp_path / "env.json").read_text())
-    (tmp_path / "env.json").unlink()
+    # Befehl schreibt Umgebung, Arbeitsverzeichnis und fd-Liste nach /lsrec/run/,
+    # einmal mit "run --", einmal direkt ohne lsrec gestartet → identisch
+    assert run_in_kit(app_image, ["run", "--", "sh", "-c", DUMP_ENV], tmp_path) == 0
+    traced = _dump(tmp_path)
     argv = restricted_run_argv(app_image, tmp_path)
     argv[2:2] = ["--rm"]
-    subprocess.run(argv + ["python3", "-c", DUMP_ENV], timeout=TIMEOUT, check=True)
-    direct = json.loads((tmp_path / "env.json").read_text())
-    for run in (traced, direct):
-        run["env"].pop("HOSTNAME", None)  # docker sets it to the (different) container id
+    subprocess.run(argv + ["sh", "-c", DUMP_ENV], timeout=TIMEOUT, check=True)
+    direct = _dump(tmp_path)
     assert traced == direct
+
+
+def test_no_locale_variable_is_added(app_image, tmp_path):
+    # Without any locale variable CPython would add LC_CTYPE=C.UTF-8 to its own
+    # environment; the app must get the starter's start environment instead.
+    argv = restricted_run_argv(app_image, tmp_path)
+    argv[2:2] = ["--rm"]
+    traced = subprocess.run(argv + NO_LOCALE + ["python3", "/lsrec/lsrec.py", "run", "--", "env", "-0"],
+                            stdout=subprocess.PIPE, timeout=TIMEOUT, check=True).stdout
+    direct = subprocess.run(argv + NO_LOCALE + ["env", "-0"],
+                            stdout=subprocess.PIPE, timeout=TIMEOUT, check=True).stdout
+    assert sorted(traced.split(b"\0")) == sorted(direct.split(b"\0"))
+    assert b"LC_CTYPE" not in traced
+
+
+def test_kit_copies_into_root_owned_volume_as_nobody(kit_image, tmp_path):
+    # the init container: default CMD as uid 65534 into a root-owned 0777 emptyDir
+    volume = "lsrec-e2e-%d" % os.getpid()
+    restricted = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]
+    docker("volume", "create", volume)
+    try:
+        docker("run", "--rm", "--user", "0", "-v", "%s:/lsrec" % volume, kit_image,
+               "sh", "-c", "chown 0:0 /lsrec && chmod 0777 /lsrec")
+        docker("run", "--rm", "--user", "65534", *restricted, "-v", "%s:/lsrec" % volume, kit_image)
+        docker("run", "--rm", "--user", "1000:1000", *restricted, "-v", "%s:/lsrec" % volume, kit_image,
+               "sh", "-c", "test -r /lsrec/lsrec.py && test -x /lsrec/bin/strace "
+                           "&& test -r /lsrec/libscanner/pod/run.py")
+    finally:
+        subprocess.run(["docker", "volume", "rm", "-f", volume], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=TIMEOUT)
 
 
 def test_probe_marks_source_and_ignores_command_failure(app_image, run_in_kit, tmp_path):

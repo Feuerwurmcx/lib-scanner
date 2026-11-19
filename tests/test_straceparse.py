@@ -1,4 +1,6 @@
+import os
 import pathlib
+import re
 
 import pytest
 
@@ -205,4 +207,5 @@ def test_real_fixture_parses_cleanly():
     p, ev = feed_all(fixture.read_text().splitlines())
     assert p.unparsed == 0
     assert any(e.kind == "exec" and e.path.endswith("/ls") for e in ev)
-    assert any(e.path.endswith("libsqlite3.so.0") for e in ev)
+    # -y gives the real file behind the soname link (libsqlite3.so.0.8.6)
+    assert any(re.match(r"libsqlite3\.so\.0(\.|$)", os.path.basename(e.path)) for e in ev)

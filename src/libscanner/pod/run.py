@@ -9,7 +9,7 @@ import select
 import signal
 import sys
 import time
-from typing import List, Optional, Set
+from typing import Dict, List, Optional, Set
 
 from .recorder import Recorder
 from .straceparse import LineParser
@@ -38,6 +38,28 @@ def log(message):
         sys.stderr.flush()
     except (OSError, ValueError):
         pass
+
+
+def initial_environ(path="/proc/self/environ"):
+    # type: (str) -> Dict[bytes, bytes]
+    """The environment this process was started with.
+
+    CPython changes its own ``os.environ`` at startup (PEP 538 adds
+    ``LC_CTYPE=C.UTF-8`` under the C locale); the app must not inherit that.
+    ``/proc/self/environ`` holds the block from exec time. Where it cannot be
+    read (not Linux), fall back to ``os.environb``.
+    """
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return dict(os.environb)
+    env = {}  # type: Dict[bytes, bytes]
+    for entry in data.split(b"\0"):
+        key, sep, value = entry.partition(b"=")
+        if sep and key:
+            env[key] = value
+    return env
 
 
 def exit_code(status):
@@ -214,7 +236,7 @@ def run_traced(cmd, out_path, strace, source="app", snapshot_interval=15.0):
             return SPAWN_FAILED
         argv = list(strace) + STRACE_OPTS + ["-o", fifo, "--"] + list(cmd)
         try:
-            tracer.strace_pid = os.posix_spawn(argv[0], argv, os.environ, setsigdef=_RESTORE_DEFAULT)
+            tracer.strace_pid = os.posix_spawn(argv[0], argv, initial_environ(), setsigdef=_RESTORE_DEFAULT)
         except OSError as e:
             log("cannot start %s: %s" % (argv[0], e))
             tracer.snapshot(complete=True, strace_exit=SPAWN_FAILED)
