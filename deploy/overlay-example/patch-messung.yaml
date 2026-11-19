@@ -1,0 +1,47 @@
+# Strategic-Merge-Patch: ergänzt das Deployment um die Messung.
+#
+# 1. Ein Init-Container kopiert das Mess-Kit (strace und den Starter lsrec.py)
+#    in das gemeinsame Volume "lsrec".
+# 2. Der Container "app" startet über den Starter. Der Starter ruft die App
+#    unter strace auf und schreibt den Mitschnitt nach /lsrec/run.
+#
+# WICHTIG: "command" ersetzt den ENTRYPOINT des Images. Tragen Sie den bisherigen
+# ENTRYPOINT des Images anstelle von ORIGINAL-STARTBEFEHL ein (bei mehreren
+# Wörtern jedes Wort als eigenes Listenelement). "args" bleiben unverändert und
+# werden wie bisher an den Startbefehl angehängt.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: APP
+spec:
+  template:
+    spec:
+      volumes:
+        - name: lsrec
+          emptyDir: {}
+      initContainers:
+        - name: lsrec-kit
+          # Das Kit-Image nutzt seinen eigenen Standardbefehl (kopiert /kit nach
+          # /lsrec). Es braucht weder Token noch Netz.
+          image: REGISTRY/lib-scanner-kit:TAG
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: lsrec
+              mountPath: /lsrec
+      containers:
+        - name: app
+          command: ["python3", "/lsrec/lsrec.py", "run", "--", "ORIGINAL-STARTBEFEHL"]
+          volumeMounts:
+            - name: lsrec
+              mountPath: /lsrec

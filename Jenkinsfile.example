@@ -1,0 +1,71 @@
+// Beispiel: eine Stage, die ein Mess-Deployment ausrollt, die Tests laufen
+// lässt, die Messdaten einsammelt und den Bericht erzeugt.
+// Alle Namen sind Parameter oder Platzhalter in Großbuchstaben.
+// Geheimnisse kommen nur über Jenkins-Credentials, nie in die Datei.
+pipeline {
+    agent any
+
+    parameters {
+        string(name: 'NAMESPACE', defaultValue: 'NAMESPACE', description: 'Namespace des Mess-Deployments')
+        string(name: 'SELECTOR', defaultValue: 'app=APP', description: 'Label-Selektor der Pods')
+        string(name: 'DEPLOYMENT', defaultValue: 'APP', description: 'Name des Deployments')
+        string(name: 'CONTAINER', defaultValue: 'app', description: 'Container, der unter strace läuft')
+        string(name: 'OVERLAY_DIR', defaultValue: 'deploy/overlay-example', description: 'Kustomize-Overlay der Messung')
+        string(name: 'KUBECONFIG_CREDENTIAL_ID', defaultValue: 'KUBECONFIG-CREDENTIAL', description: 'Jenkins-Credential (Datei) mit der kubeconfig')
+        string(name: 'DEFECTDOJO_CREDENTIAL_ID', defaultValue: 'DEFECTDOJO-CREDENTIAL', description: 'Jenkins-Credential (Secret Text) mit dem API-Token')
+        string(name: 'DEFECTDOJO_URL', defaultValue: 'https://DEFECTDOJO.example', description: 'Basis-URL von DefectDojo')
+        string(name: 'PRODUCT_ID', defaultValue: '1', description: 'Produkt-ID in DefectDojo')
+        string(name: 'TAG', defaultValue: '', description: 'Optional: nur Findings mit diesem DefectDojo-Tag')
+    }
+
+    stages {
+        stage('Laufzeit-Urteil') {
+            steps {
+                withCredentials([
+                    file(credentialsId: params.KUBECONFIG_CREDENTIAL_ID, variable: 'KUBECONFIG'),
+                    string(credentialsId: params.DEFECTDOJO_CREDENTIAL_ID, variable: 'DEFECTDOJO_TOKEN')
+                ]) {
+                    // 1. Mess-Deployment ausrollen
+                    sh 'kubectl apply -k "$OVERLAY_DIR" -n "$NAMESPACE"'
+
+                    // 2. Auf Bereitschaft warten
+                    sh 'kubectl rollout status "deployment/$DEPLOYMENT" -n "$NAMESPACE" --timeout=300s'
+
+                    // 3. Platzhalter: Hier laufen die Tests des Projekts gegen das Mess-Deployment.
+                    sh 'TESTS-LAUFEN-LASSEN'
+
+                    // 4. Messdaten aus den Pods einsammeln
+                    sh '''
+                        lib-scanner collect \\
+                            --namespace "$NAMESPACE" \\
+                            --selector "$SELECTOR" \\
+                            --container "$CONTAINER" \\
+                            --out lauf
+                    '''
+
+                    // 5. Bericht erzeugen. Der Token liegt nur in der Umgebungsvariable
+                    //    DEFECTDOJO_TOKEN; lib-scanner liest ihn von dort.
+                    script {
+                        // Platzhalter: Testabdeckung in Prozent ermitteln (z. B. aus dem Coverage-Bericht).
+                        env.COVERAGE = sh(returnStdout: true, script: 'COVERAGE-ERMITTELN').trim()
+                        def tagArg = params.TAG ? '--tag "$TAG"' : ''
+                        sh """
+                            lib-scanner report \\
+                                --run lauf \\
+                                --defectdojo-url "\$DEFECTDOJO_URL" \\
+                                --product-id "\$PRODUCT_ID" \\
+                                --coverage "\$COVERAGE" \\
+                                ${tagArg} \\
+                                --out bericht
+                        """
+                    }
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'bericht/**', allowEmptyArchive: true
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,9 @@
+# Beispiel-Overlay: macht aus einem normalen Deployment ein gemessenes.
+# Alle Namen sind Platzhalter in Großbuchstaben. Vor dem Einsatz ersetzen.
+#
+# Ausrollen:  kubectl apply -k deploy/overlay-example -n NAMESPACE
+resources:
+  - base-deployment.yaml
+
+patches:
+  - path: patch-messung.yaml

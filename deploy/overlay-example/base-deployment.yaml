@@ -1,0 +1,30 @@
+# Beispiel für das normale, ungemessene Deployment. In der Praxis kommt hier
+# Ihr eigenes Deployment hin (als Resource oder als Verweis auf Ihre Basis).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: APP
+  labels:
+    app: APP
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: APP
+  template:
+    metadata:
+      labels:
+        app: APP
+    spec:
+      serviceAccountName: SERVICEACCOUNT
+      containers:
+        - name: app
+          image: REGISTRY/APP:TAG
+          ports:
+            - containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10

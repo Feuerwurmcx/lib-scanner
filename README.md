@@ -1,0 +1,192 @@
+# lib-scanner
+
+lib-scanner stuft Schwachstellen-Findings nach dem Laufzeitverhalten einer
+Anwendung ein. Es misst, welche Dateien eine laufende Anwendung im Test
+tatsächlich startet oder öffnet, und ordnet jedes Finding dem Paket zu, zu dem
+die Datei gehört. Daraus entsteht ein Bericht, der zeigt, welcher verwundbare
+Code geladen wurde und welcher nie angefasst wurde.
+
+Das Werkzeug stuft ein, es schließt keine Findings. Die Lücke bleibt im Image.
+
+## So funktioniert es
+
+1. Ein Init-Container kopiert ein Mess-Kit (`strace` und den Starter
+   `lsrec.py`) in ein gemeinsames Volume.
+2. Der Container der Anwendung startet über den Starter. Der Starter ruft die
+   Anwendung unter `strace` auf und schreibt jedes Datei-Öffnen und jeden
+   Programmstart mit.
+3. Die Tests laufen gegen die gemessene Anwendung.
+4. `lib-scanner collect` holt per `kubectl exec` den Mitschnitt und ein
+   Inventar der installierten Pakete aus den Pods in ein Lauf-Verzeichnis.
+5. `lib-scanner report` vergleicht Findings, Inventar und Mitschnitt und
+   schreibt den Bericht.
+
+## Voraussetzungen
+
+- Python 3.8 oder neuer im Image der Anwendung (der Starter und das Inventar
+  laufen mit dem `python3` des Images) und ein beschreibbares Volume im
+  Container der Anwendung.
+- Der Cluster erlaubt `ptrace` im eigenen Container des Pods. Ein
+  privilegierter Pod ist nicht nötig.
+- Die Berechtigung für `kubectl exec` im Namespace, in dem gesammelt wird.
+- Das Build-Argument `BASE` des Kits passt zur Distribution des Images der
+  Anwendung, damit `strace` eine kompatible C-Bibliothek findet.
+- Auf dem Rechner, der `collect` und `report` ausführt: Python 3.8 oder neuer
+  und `kubectl`. Das Werkzeug braucht dort keine weiteren Pakete.
+
+## Die fünf Urteile
+
+- `geladen`: Mindestens eine Code-Datei des Pakets wurde gestartet oder
+  geöffnet (ein Programm, eine `.so`, ein Python-Modul).
+- `nur_gelesen`: Es wurden nur Nicht-Code-Dateien des Pakets geöffnet,
+  zum Beispiel Konfiguration, Zertifikate oder Sprachdateien.
+- `nicht_zuordenbar`: Das Finding lässt sich keiner Datei sicher zuordnen,
+  etwa bei unbekannter Paketart, einem Paket ohne Dateiliste oder einem
+  Rust-Crate, das in keinem Binary gefunden wurde. Das ist nie eine
+  Entwarnung.
+- `nie_angefasst`: Das Paket hat Dateien im Inventar, und keine davon wurde in
+  einem gemessenen Pod gestartet oder geöffnet.
+- `nicht_im_image`: Das Paket steht in dieser Version nicht im Inventar. Das
+  gilt nur für Paketarten mit vollständigem Inventar (`rpm`, `pypi`).
+
+Der Bericht ist nach Urteil sortiert, in der Reihenfolge oben, dann nach
+Schweregrad und EPSS.
+
+## Schnellstart
+
+Alle Namen in Großbuchstaben sind Platzhalter.
+
+**1. Kit-Image bauen** (aus dem Wurzelverzeichnis dieses Repositorys; `BASE`
+passend zum Image der Anwendung wählen) und in Ihre Registry laden:
+
+```
+docker build -f kit/Dockerfile --build-arg BASE=BASE-IMAGE -t REGISTRY/lib-scanner-kit:TAG .
+docker push REGISTRY/lib-scanner-kit:TAG
+```
+
+**2. Patch anwenden.** Das Beispiel-Overlay in `deploy/overlay-example/` macht
+aus einem Deployment ein gemessenes. Es ergänzt das Volume `lsrec`, den
+Init-Container `lsrec-kit` und den Startbefehl des Containers `app`.
+Platzhalter ersetzen, und den bisherigen `ENTRYPOINT` des Images anstelle von
+`ORIGINAL-STARTBEFEHL` eintragen, weil `command` ihn ersetzt. Dann:
+
+```
+kubectl apply -k deploy/overlay-example -n NAMESPACE
+kubectl rollout status deployment/APP -n NAMESPACE
+```
+
+**3. Tests laufen lassen** gegen das gemessene Deployment. Wie die Tests
+starten, entscheidet Ihr Projekt. Das Werkzeug kennt nur „Messung läuft" und
+„jetzt einsammeln".
+
+**4. Einsammeln:**
+
+```
+lib-scanner collect --namespace NAMESPACE --selector app=APP --container app --out lauf
+```
+
+Weitere Optionen: `--kubectl PFAD` und `--context K`. Gesammelt werden alle
+Pods, die zum Selektor passen. `collect` führt außerdem jeden Exec-Probe-Befehl
+(Liveness, Readiness, Startup) einmal selbst unter `strace` im Pod aus, weil
+der Cluster diese Befehle am Mitschnitt vorbei startet.
+
+**5. Bericht erzeugen**, mit einem Finding-Export als Datei:
+
+```
+lib-scanner report --run lauf --findings export.json --coverage 94 --out bericht
+```
+
+oder direkt aus DefectDojo. Der Token steht nur in der Umgebungsvariable
+`DEFECTDOJO_TOKEN`, nie auf der Kommandozeile:
+
+```
+export DEFECTDOJO_TOKEN=...
+lib-scanner report --run lauf --defectdojo-url https://DEFECTDOJO.example --product-id 1 --coverage 94 --out bericht
+```
+
+Weitere Optionen von `report`:
+
+- `--tag T` (mehrfach möglich) grenzt die Findings über ihre DefectDojo-Tags
+  ein. Der Bericht nennt den Filter und die Zahl der ausgefilterten Findings.
+- `--coverage-threshold ZAHL` setzt die Schwelle der Testabdeckung (Vorgabe: 80).
+  Liegt `--coverage` darunter, trägt der Bericht einen Warnhinweis. Die Urteile
+  werden nicht herabgestuft.
+- `--image-digest D` wählt einen Image-Digest, wenn die Pods mehrere haben.
+
+Ein vollständiges Beispiel für Jenkins steht in `Jenkinsfile.example`.
+
+## Die Berichtsdateien
+
+`report` schreibt in das Verzeichnis von `--out`:
+
+- `bericht.json`: vollständig und maschinenlesbar.
+- `bericht.csv`: eine Zeile pro Finding.
+- `bericht.md`: Zusammenfassung zum Lesen.
+
+Der Kopf des Berichts nennt Image-Digest, gemessene Pods, Messzeitraum,
+Testabdeckung, Kennzahlen zur Gesundheit des Mitschnitts und die bekannten
+Lücken dieses Laufs. Dazu kommt eine Kandidatenliste: Pakete und Programme mit
+dem Urteil `nie_angefasst` und die Zahl der Findings, die mit ihnen
+verschwänden. Abhängigkeiten zwischen Paketen sind dabei nicht geprüft.
+
+## Wann ein Lauf ungültig ist
+
+Ist der Mitschnitt abgebrochen, lückenhaft oder leer, fehlt das Inventar, oder
+passen die Pods nicht zusammen (zum Beispiel mehrere Image-Digests), ist der
+Lauf ungültig. `lib-scanner report` schreibt dann keinen Bericht, nennt die
+Gründe auf der Fehlerausgabe und endet mit Exit-Code 2. Ein ungültiger Lauf
+darf nie Urteile liefern, denn fehlende Daten dürfen nicht wie „nichts
+beobachtet" aussehen.
+
+Exit-Codes von `lib-scanner`: 0 in Ordnung, 2 ungültiger Lauf, 1 alles andere
+(zum Beispiel falsche Optionen oder ein Fehler beim Lesen der Findings).
+
+## Entwicklung
+
+```
+pip install -e '.[dev]'
+pytest
+pytest tests/e2e -m e2e
+```
+
+`pytest` führt die Unit-Tests aus. Die End-to-End-Tests unter `tests/e2e`
+brauchen Docker. Die Tests für das Beispiel-Overlay rendern es mit
+`kubectl kustomize` und werden übersprungen, wenn `kubectl` fehlt.
+
+Der Code im Pod (`src/libscanner/pod/` und `kit/lsrec.py`) nutzt nur die
+Standardbibliothek und läuft mit Python 3.8. Auch die Kommandozeile hat
+außerhalb der Entwicklung keine Abhängigkeiten.
+
+## Grenzen
+
+Jeder Bericht weist die ersten vier Punkte selbst aus.
+
+- Workloads desselben Images, die nicht im Lauf enthalten sind (weitere
+  Deployments, Jobs, CronJobs), werden nicht gemessen. Der Bericht nennt, welche
+  Pods gemessen wurden.
+- `kubectl exec`-Sitzungen und Zugriffe über `io_uring` werden nicht erfasst.
+- Geladen heißt nicht ausgenutzt. Das Urteil gilt auf Datei- und Paketebene,
+  nicht auf Funktionsebene. Pakete wie `glibc` sind immer geladen.
+- Pfade, die das Inventar nicht lesen konnte, stehen im Bericht. Pakete darin
+  fehlen im Inventar.
+- Die Aussage `nie_angefasst` ist nur so gut wie die Tests. Die Testabdeckung
+  steht im Bericht und warnt unter der Schwelle.
+- Der Starter ist Prozess 1 im Container und leitet nur SIGTERM und SIGINT an
+  die Anwendung weiter. Andere Signale, etwa SIGHUP, erreichen sie nicht.
+- Hat ein Paket eine andere installierte Version als das Finding, lautet das
+  Urteil `nicht_im_image`. Die Notiz nennt die installierte Version.
+- Rust-Crates findet das Werkzeug nur dort, wo das Binary Spuren des Builds
+  enthält. Ein fehlendes Crate ist deshalb `nicht_zuordenbar`, nie eine
+  Entwarnung.
+- Abhängigkeiten zwischen RPM-Paketen werden nicht geprüft. Die
+  Kandidatenliste ist kein Entfernungsplan.
+- Java, Node.js, C++ und Embedded sind nicht vorgesehen. Gemessen wird nicht in
+  Produktion.
+
+## Ausblick: Stufe 2
+
+Stufe 2 soll das Ergebnis nach DefectDojo zurückschreiben, als befristete
+Risikoakzeptanz mit dem Beleg als Notiz, bei jedem neuen Image erneut
+bestätigt, und es als VEX ausgeben („not affected, vulnerable code not in
+execute path"). Voraussetzung ist, dass sich die Berichte aus Stufe 1 in der
+Praxis als verlässlich erwiesen haben. Das ist noch nicht gebaut.
