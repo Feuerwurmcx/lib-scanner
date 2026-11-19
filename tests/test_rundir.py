@@ -186,3 +186,47 @@ def test_empty_inventory_is_invalid(tmp_path):
     with pytest.raises(InvalidRun) as exc:
         load_run(str(tmp_path))
     assert "keine Pakete" in exc.value.problems[0]
+
+
+def test_lost_tail_is_invalid(tmp_path):
+    make_run(tmp_path, lost_tail=True)
+    with pytest.raises(InvalidRun) as exc:
+        load_run(str(tmp_path))
+    assert any("ohne abschließenden Schnappschuss" in p for p in exc.value.problems)
+
+
+def test_lost_tail_in_probe_is_invalid(tmp_path):
+    make_run(tmp_path, probes=[observation([event("/x")], source="probe", lost_tail=True)])
+    with pytest.raises(InvalidRun) as exc:
+        load_run(str(tmp_path))
+    assert any("probe-0.json" in p and "Schnappschuss" in p for p in exc.value.problems)
+
+
+def test_lost_tail_must_be_boolean(tmp_path):
+    make_run(tmp_path, lost_tail="nein")
+    with pytest.raises(InvalidRun):
+        load_run(str(tmp_path))
+
+
+def test_missing_lost_tail_counts_as_false_and_restarts_are_summed(tmp_path):
+    for name, restarts in (("web-1", 2), ("web-2", 1)):
+        pod(tmp_path, name=name)
+        p = path_of(tmp_path, "pods", name, "beobachtet.json")
+        data = json.load(open(p))
+        assert "lost_tail" not in data["health"]
+        data["restarts"] = restarts
+        json.dump(data, open(p, "w"))
+    write_lauf(str(tmp_path), "s", ["web-1", "web-2"])
+    run = load_run(str(tmp_path))
+    assert run.health["lost_tail"] is False
+    assert run.health["restarts"] == 3
+
+
+def test_invalid_restarts_is_invalid(tmp_path):
+    make_run(tmp_path)
+    p = path_of(tmp_path, "pods", "web-1", "beobachtet.json")
+    data = json.load(open(p))
+    data["restarts"] = "zwei"
+    json.dump(data, open(p, "w"))
+    with pytest.raises(InvalidRun):
+        load_run(str(tmp_path))

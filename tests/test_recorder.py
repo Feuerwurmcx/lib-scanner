@@ -238,3 +238,46 @@ def test_relative_path_follows_cwd_changes(tmp_path, rec, proc):
     got = entries(load(rec))
     assert got[(os.path.realpath(str(tmp_path / "a" / "libx.so")), "open")]["count"] == 1
     assert got[(os.path.realpath(str(tmp_path / "b" / "libx.so")), "open")]["count"] == 2
+
+
+# -- lost tail: the previous container start ended without a final snapshot --
+
+def _predecessor(out, proc, complete):
+    a = Recorder(out, proc_root=str(proc), now=lambda: 1763546400.0)
+    a.handle(Event(1, "open", "/a/one", True))
+    a.snapshot(complete=complete)
+
+
+def test_incomplete_predecessor_sets_lost_tail(tmp_path, proc):
+    out = str(tmp_path / "beobachtet.json")
+    _predecessor(out, proc, complete=False)
+    b = Recorder(out, proc_root=str(proc))
+    b.snapshot(complete=True)
+    data = json.load(open(out))
+    assert data["health"]["lost_tail"] is True
+    assert data["restarts"] == 1
+
+
+def test_complete_predecessor_does_not_set_lost_tail(tmp_path, proc):
+    out = str(tmp_path / "beobachtet.json")
+    _predecessor(out, proc, complete=True)
+    b = Recorder(out, proc_root=str(proc))
+    b.snapshot()
+    assert json.load(open(out))["health"]["lost_tail"] is False
+
+
+def test_fresh_recorder_has_no_lost_tail(tmp_path, rec):
+    rec.snapshot()
+    assert load(rec)["health"]["lost_tail"] is False
+
+
+def test_lost_tail_survives_further_restarts(tmp_path, proc):
+    out = str(tmp_path / "beobachtet.json")
+    _predecessor(out, proc, complete=False)
+    b = Recorder(out, proc_root=str(proc))
+    b.snapshot(complete=True)  # this start ended cleanly ...
+    c = Recorder(out, proc_root=str(proc))
+    c.snapshot(complete=True)  # ... but the tail of the first one is still missing
+    data = json.load(open(out))
+    assert data["health"]["lost_tail"] is True
+    assert data["restarts"] == 2

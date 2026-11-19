@@ -156,6 +156,12 @@ Gründe auf der Fehlerausgabe und endet mit Exit-Code 2. Ein ungültiger Lauf
 darf nie Urteile liefern, denn fehlende Daten dürfen nicht wie „nichts
 beobachtet" aussehen.
 
+Ungültig ist ein Lauf auch, wenn ein früherer Start des gemessenen Containers
+ohne abschließenden Schnappschuss endete, etwa nach einem harten Abbruch wegen
+Speichermangels oder nach Ablauf der Frist beim Beenden. Dann fehlen bis zu
+15 Sekunden an Beobachtungen; der Mitschnitt trägt `health.lost_tail: true`.
+Die Zahl der Neustarts steht im Kopf des Berichts.
+
 Exit-Codes von `lib-scanner`: 0 in Ordnung, 2 ungültiger Lauf, 1 alles andere
 (zum Beispiel falsche Optionen oder ein Fehler beim Lesen der Findings).
 

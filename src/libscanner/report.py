@@ -120,6 +120,7 @@ def _markdown(report: dict) -> str:
     g = kopf["gesundheit"]
     out.append("- Messung: %d Zeilen, %d nicht auswertbar, %d nicht auflösbar"
                % (g["lines"], g["unparsed"], g["unresolved"]))
+    out.append("- Neustarts des Containers: %d" % g.get("restarts", 0))
     out.append("- Exec-Probes: %d" % len(kopf["exec_probes"]))
     flt = kopf["filter"]
     out.append("- Filter: %s; %d Findings ausgefiltert"

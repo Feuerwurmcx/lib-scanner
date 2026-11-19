@@ -117,6 +117,12 @@ def _check_observation(data: dict, label: str, default_source: str,
     pipe = health.get("pipe_broken")
     if not isinstance(pipe, bool):
         problems.append("%s: health.pipe_broken fehlt oder ist kein Boolean" % label)
+    lost_tail = health.get("lost_tail", False)
+    if not isinstance(lost_tail, bool):
+        problems.append("%s: health.lost_tail ist kein Boolean" % label)
+    restarts = data.get("restarts", 0)
+    if not _is_int(restarts) or restarts < 0:
+        problems.append("%s: restarts ist keine Zahl" % label)
     if len(problems) > start:
         return None
     if health["unparsed"] > 0:
@@ -125,6 +131,10 @@ def _check_observation(data: dict, label: str, default_source: str,
         problems.append("%s: %d Pfade der Messung nicht auflösbar" % (label, health["unresolved"]))
     if pipe:
         problems.append("%s: Messkanal abgebrochen (pipe_broken)" % label)
+    if lost_tail:
+        problems.append("%s: Ein früherer Start des Containers endete ohne abschließenden "
+                        "Schnappschuss; bis zu einem Schnappschuss-Intervall an Beobachtungen "
+                        "fehlt (lost_tail)" % label)
     clean = []  # type: List[dict]
     for i, ev in enumerate(events):
         if (not isinstance(ev, dict) or not isinstance(ev.get("path"), str)
@@ -137,7 +147,9 @@ def _check_observation(data: dict, label: str, default_source: str,
         clean.append({"path": ev["path"], "kind": ev["kind"], "first": ev.get("first", ""),
                       "count": ev["count"], "by": ev.get("by", ""),
                       "source": "app" if source == "app" else "probe"})
-    return clean, health
+    return clean, {"lines": health["lines"], "unparsed": health["unparsed"],
+                   "unresolved": health["unresolved"], "pipe_broken": pipe,
+                   "lost_tail": lost_tail, "restarts": restarts}
 
 
 def _check_inventory(data: dict, label: str, problems: List[str]) -> bool:
@@ -253,7 +265,8 @@ def load_run(run_dir: str, image_digest: Optional[str] = None) -> Run:
 
     inventories = []  # type: List[dict]
     event_sources = []  # type: List[List[dict]]
-    health = {"lines": 0, "unparsed": 0, "unresolved": 0, "pipe_broken": False}
+    health = {"lines": 0, "unparsed": 0, "unresolved": 0, "pipe_broken": False,
+              "lost_tail": False, "restarts": 0}
     starts = []  # type: List[str]
     updates = []  # type: List[str]
     exec_probes = []  # type: List[List[str]]
@@ -278,6 +291,9 @@ def load_run(run_dir: str, image_digest: Optional[str] = None) -> Run:
             for key in ("lines", "unparsed", "unresolved"):
                 health[key] += h[key]
             health["pipe_broken"] = health["pipe_broken"] or h["pipe_broken"]
+            health["lost_tail"] = health["lost_tail"] or h["lost_tail"]
+            if default_source == "app":
+                health["restarts"] += h["restarts"]
             if isinstance(data.get("started"), str):
                 starts.append(data["started"])
             if isinstance(data.get("updated"), str):

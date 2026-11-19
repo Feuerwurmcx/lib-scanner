@@ -36,6 +36,8 @@ class Recorder:
         self._unparsed = 0
         self._unresolved = 0
         self._pipe_broken = False
+        # sticky: an earlier container start ended without a final snapshot
+        self._lost_tail = False
         self._load_existing()
 
     # -- persistence -------------------------------------------------------
@@ -73,6 +75,7 @@ class Recorder:
             unparsed = int(health["unparsed"])
             unresolved = int(health["unresolved"])
             broken = bool(health["pipe_broken"])
+            lost_tail = bool(health.get("lost_tail", False)) or data["complete"] is not True
         except (KeyError, TypeError, ValueError, AttributeError):
             self._pipe_broken = True
             return
@@ -83,6 +86,7 @@ class Recorder:
         self._unparsed = unparsed
         self._unresolved = unresolved
         self._pipe_broken = broken
+        self._lost_tail = lost_tail
 
     def snapshot(
         self,
@@ -104,6 +108,7 @@ class Recorder:
                 "unparsed": self._unparsed,
                 "unresolved": self._unresolved,
                 "pipe_broken": self._pipe_broken,
+                "lost_tail": self._lost_tail,
                 "strace_exit": strace_exit,
             },
             "events": list(self._entries.values()),

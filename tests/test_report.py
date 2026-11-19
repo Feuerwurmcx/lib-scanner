@@ -111,3 +111,14 @@ def test_json_is_valid_and_creates_out_dir(tmp_path):
     write_reports(build_report(_run(tmp_path / "run"), _judged(), 90, 80, [], 0), str(out))
     assert sorted(os.listdir(out)) == ["bericht.csv", "bericht.json", "bericht.md"]
     assert json.loads((out / "bericht.json").read_text(encoding="utf-8"))["schema"] == 1
+
+
+def test_head_carries_lost_tail_and_restarts(tmp_path):
+    run = _run(tmp_path / "run")
+    run.health["restarts"] = 2
+    rep = build_report(run, _judged(), 90, 80, [], 0)
+    assert rep["kopf"]["gesundheit"]["lost_tail"] is False
+    assert rep["kopf"]["gesundheit"]["restarts"] == 2
+    out = tmp_path / "out"
+    write_reports(rep, str(out))
+    assert "- Neustarts des Containers: 2" in (out / "bericht.md").read_text(encoding="utf-8")
