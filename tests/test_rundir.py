@@ -249,3 +249,19 @@ def test_invalid_lifecycle_hooks_are_invalid(tmp_path, hooks):
     with pytest.raises(InvalidRun) as exc:
         load_run(str(tmp_path))
     assert any("lifecycle_hooks" in p for p in exc.value.problems)
+
+
+def test_unscanned_is_merged_and_optional(tmp_path):
+    pod(tmp_path, name="web-1", inv=inventory(unscanned=["/b", "/a"]))
+    pod(tmp_path, name="web-2", inv=inventory(unscanned=["/a"]))
+    pod(tmp_path, name="web-3")  # older inventory without the key
+    write_lauf(str(tmp_path), "s", ["web-1", "web-2", "web-3"])
+    assert load_run(str(tmp_path)).inventory["unscanned"] == ["/a", "/b"]
+
+
+@pytest.mark.parametrize("value", ["/a", [1], None])
+def test_invalid_unscanned_is_invalid(tmp_path, value):
+    make_run(tmp_path, inv=inventory(unscanned=value))
+    with pytest.raises(InvalidRun) as exc:
+        load_run(str(tmp_path))
+    assert any("unscanned" in p for p in exc.value.problems)

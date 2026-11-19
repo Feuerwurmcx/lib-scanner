@@ -266,3 +266,19 @@ def test_opening_a_wheel_or_egg_counts_as_code_use():
 
 def test_untouched_archive_package_is_nie_angefasst():
     assert v(F("pypi", "pip", "24.0"), [], _archive_inv()).verdict == "nie_angefasst"
+
+
+def test_cargo_nie_angefasst_needs_every_program_scanned():
+    inv = {**INV, "unscanned": ["/opt/secret-tool"], "unreadable": ["/opt/secret-tool"]}
+    j = v(F("cargo", "zstd-safe", "8.0.0"), [], inv)
+    assert j.verdict == "nicht_zuordenbar"
+    assert j.note == "Nicht alle Programme konnten nach Crates durchsucht werden"
+    assert j.evidence == ["/usr/local/bin/uv"]
+    # used crates and other package types are unaffected
+    assert v(F("cargo", "zstd-safe", "8.0.0"), [ev("/usr/local/bin/uv", "exec")], inv).verdict == "geladen"
+    assert v(F("rpm", "curl", "8.0-1"), [], inv).verdict == "nie_angefasst"
+
+
+def test_unreadable_without_unscanned_keeps_cargo_nie_angefasst():
+    inv = {**INV, "unreadable": ["/root"], "unscanned": []}
+    assert v(F("cargo", "zstd-safe", "8.0.0"), [], inv).verdict == "nie_angefasst"

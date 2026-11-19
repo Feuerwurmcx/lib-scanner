@@ -245,8 +245,15 @@ def _os_info():
     return info
 
 
-def _cargo_packages(roots, skip, unreadable):
-    # type: (Sequence[str], Sequence[str], List[str]) -> List[Dict[str, Any]]
+def _cargo_packages(roots, skip, unreadable, unscanned):
+    # type: (Sequence[str], Sequence[str], List[str], List[str]) -> List[Dict[str, Any]]
+    """Crates in the ELF files below ``roots``.
+
+    ``unscanned`` gets every path that could hide a program the scan did not
+    see: files that could not be opened or mapped, and directories that could
+    not be listed but can be entered (files inside can still be executed by
+    path). Everything in ``unscanned`` is also added to ``unreadable``.
+    """
     skipped = {os.path.realpath(s) for s in skip}
     found = {}  # type: Dict[Tuple[str, str], Tuple[Set[str], Set[str]]]  # -> (sources, files)
 
@@ -254,6 +261,8 @@ def _cargo_packages(roots, skip, unreadable):
         # type: (OSError) -> None
         if exc.errno != errno.ENOENT and exc.filename:
             unreadable.append(exc.filename)
+            if os.access(exc.filename, os.X_OK):
+                unscanned.append(exc.filename)
 
     for root in roots:
         for cur, dirs, names in os.walk(root, followlinks=False, onerror=on_error):
@@ -271,6 +280,7 @@ def _cargo_packages(roots, skip, unreadable):
                 except OSError as exc:
                     if exc.errno != errno.ENOENT:  # vanished files are fine
                         unreadable.append(full)
+                        unscanned.append(full)
                     continue
                 real = os.path.realpath(full)
                 for crate in crates:
@@ -293,9 +303,10 @@ def build_inventory(roots=("/",), skip=_DEFAULT_SKIP):
     # type: (Sequence[str], Sequence[str]) -> Dict[str, Any]
     """The complete ``inventar.json`` content (rpm, pypi and cargo packages)."""
     unreadable = []  # type: List[str]
+    unscanned = []  # type: List[str]
     rpm, rpm_complete = rpm_packages()
     pypi = pypi_packages(roots, skip, unreadable)
-    cargo = _cargo_packages(roots, skip, unreadable)
+    cargo = _cargo_packages(roots, skip, unreadable, unscanned)
     packages = rpm + pypi + cargo
     packages.sort(key=lambda p: (p["type"], p["name"], p["version"]))
     return {
@@ -303,6 +314,7 @@ def build_inventory(roots=("/",), skip=_DEFAULT_SKIP):
         "os": _os_info(),
         "complete": {"rpm": rpm_complete, "pypi": True, "cargo": False},
         "unreadable": sorted(set(unreadable)),
+        "unscanned": sorted(set(unscanned)),
         "packages": packages,
     }
 

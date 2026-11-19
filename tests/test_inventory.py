@@ -372,6 +372,44 @@ def test_build_inventory_reports_unreadable_dir_and_file(tmp_path, rpm_ok):
         os.chmod(str(locked), 0o755)
         os.chmod(str(secret), 0o644)
     assert inv["unreadable"] == sorted({str(locked), str(secret)})
+    # the unreadable file could be an unscanned program; the 0o000 directory
+    # can neither be listed nor entered, so nothing in it can be executed
+    assert inv["unscanned"] == [str(secret)]
+
+
+def test_build_inventory_searchable_but_unlistable_dir_is_unscanned(tmp_path, rpm_ok):
+    if os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    make_elf(hidden / "tool", strings=[ZSTD])
+    os.chmod(str(hidden), 0o100)
+    try:
+        inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    finally:
+        os.chmod(str(hidden), 0o755)
+    assert inv["unscanned"] == [str(hidden)]
+    assert str(hidden) in inv["unreadable"]
+    assert [p for p in inv["packages"] if p["type"] == "cargo"] == []
+
+
+def test_build_inventory_mmap_failure_is_unscanned(tmp_path, monkeypatch, rpm_ok):
+    import errno
+    import mmap
+    make_elf(tmp_path / "big", strings=[ZSTD])
+
+    def failing(*args, **kwargs):
+        raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    monkeypatch.setattr(mmap, "mmap", failing)
+    inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    assert inv["unscanned"] == [str(tmp_path / "big")]
+    assert inv["unreadable"] == [str(tmp_path / "big")]
+
+
+def test_build_inventory_nothing_unscanned(tmp_path, rpm_ok):
+    make_elf(tmp_path / "ok", strings=[ZSTD])
+    assert build_inventory(roots=[str(tmp_path)], skip=[])["unscanned"] == []
 
 
 def test_build_inventory_reads_os_release(tmp_path, monkeypatch, rpm_ok):

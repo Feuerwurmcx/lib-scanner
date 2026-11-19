@@ -97,8 +97,9 @@ def _pathtrace(fh):
     # type: (object) -> List[Tuple[str, str]]
     try:
         mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)  # type: ignore
-    except (ValueError, OSError):  # empty or unmappable file
+    except ValueError:  # empty file
         return []
+    # any other failure (OSError) propagates: the file was not scanned
     try:
         found = {
             (m.group(1).decode("ascii"), m.group(2).decode("ascii"))
@@ -114,7 +115,8 @@ def crates_in_elf(path):
     """Crates compiled into an ELF file and where they were found.
 
     Second value: ``"auditable"``, ``"pathtrace"`` or ``""`` (nothing found, or
-    not an ELF file). Raises OSError only if the file cannot be opened/read.
+    not an ELF file). Raises OSError if the file cannot be opened, read or
+    mapped: it was not scanned.
     """
     with open(path, "rb") as fh:
         if fh.read(4) != b"\x7fELF":

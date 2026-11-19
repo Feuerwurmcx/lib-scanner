@@ -170,6 +170,9 @@ def _check_inventory(data: dict, label: str, problems: List[str]) -> bool:
         problems.append("%s: 'complete' fehlt oder ist kein Objekt" % label)
     if not isinstance(unreadable, list) or not all(isinstance(p, str) for p in unreadable):
         problems.append("%s: 'unreadable' ist keine Liste von Pfaden" % label)
+    unscanned = data.get("unscanned", [])
+    if not isinstance(unscanned, list) or not all(isinstance(p, str) for p in unscanned):
+        problems.append("%s: 'unscanned' ist keine Liste von Pfaden" % label)
     if len(problems) > start:
         return False
     if not packages:
@@ -217,8 +220,9 @@ def _merge_inventories(inventories: List[dict]) -> dict:
     complete = {k: all(inv["complete"].get(k) is True for inv in inventories)
                 for k in sorted(kinds)}
     unreadable = sorted({p for inv in inventories for p in inv.get("unreadable", [])})
+    unscanned = sorted({p for inv in inventories for p in inv.get("unscanned", [])})
     return {"schema": SCHEMA, "os": inventories[0].get("os"), "complete": complete,
-            "unreadable": unreadable, "packages": packages}
+            "unreadable": unreadable, "unscanned": unscanned, "packages": packages}
 
 
 def load_run(run_dir: str, image_digest: Optional[str] = None) -> Run:

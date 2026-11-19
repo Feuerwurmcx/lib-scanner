@@ -43,7 +43,10 @@ def test_report_head_and_summary(tmp_path):
     assert low["kopf"]["filter"] == {"tags": ["prod"], "ausgefiltert": 3}
     assert low["kopf"]["pods"] == ["web-1"]
     assert low["kopf"]["image_digest"] == "sha256:aaaa"
-    assert len(low["kopf"]["luecken"]) == 3 and low["kopf"]["nicht_lesbar"] == []
+    assert len(low["kopf"]["luecken"]) == 4 and low["kopf"]["nicht_lesbar"] == []
+    assert low["kopf"]["luecken"][3] == (
+        "Ein Rust-Crate kann zusätzlich in einem Programm stecken, das keine Spuren davon "
+        "trägt; ‚nie angefasst' gilt bei cargo nur für die gefundenen Programme.")
     assert low["findings"][0]["beleg"] == ["/lib64/libc.so.6"]
     assert low["findings"][0]["epss"] is None and low["findings"][0]["tags"] == ["prod"]
 
@@ -52,9 +55,9 @@ def test_unreadable_paths_become_a_gap(tmp_path):
     run = _run(tmp_path, inv=inventory(unreadable=["/root", "/data"]))
     rep = build_report(run, [], 90, 80, [], 0)
     assert rep["kopf"]["nicht_lesbar"] == ["/data", "/root"]
-    assert rep["kopf"]["luecken"][3] == ("2 Pfade waren für das Inventar nicht lesbar; "
+    assert rep["kopf"]["luecken"][4] == ("2 Pfade waren für das Inventar nicht lesbar; "
                                          "Pakete darin fehlen im Inventar.")
-    assert len(rep["kopf"]["luecken"]) == 4
+    assert len(rep["kopf"]["luecken"]) == 5
 
 
 def test_candidates_grouped_and_counted(tmp_path):

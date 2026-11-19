@@ -1,5 +1,9 @@
+import errno
+import mmap
 import struct
 import zlib
+
+import pytest
 
 from helpers.make_elf import make_elf
 from libscanner.pod.elfcrates import crates_in_elf
@@ -109,3 +113,14 @@ def test_section_beyond_file_falls_back(tmp_path):
 def test_deeply_nested_json_falls_back(tmp_path):
     make_elf(tmp_path / "x", raw_dep_v0=zlib.compress(b"[" * 200000), strings=[PATH_ZSTD])
     assert crates_in_elf(str(tmp_path / "x")) == ([("zstd-safe", "8.0.0")], "pathtrace")
+
+
+def test_mmap_failure_is_not_swallowed(tmp_path, monkeypatch):
+    make_elf(tmp_path / "x", strings=[PATH_ZSTD])
+
+    def failing(*args, **kwargs):
+        raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    monkeypatch.setattr(mmap, "mmap", failing)
+    with pytest.raises(OSError):
+        crates_in_elf(str(tmp_path / "x"))

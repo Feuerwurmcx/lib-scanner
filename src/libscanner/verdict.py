@@ -176,6 +176,10 @@ def judge(findings: List[Finding], inventory: dict, events: List[dict]) -> List[
             out.append(Judged(f, "geladen", _evidence(used), grade))
         elif opened:
             out.append(Judged(f, "nur_gelesen", _evidence(opened), grade))
+        elif f.type == "cargo" and inventory.get("unscanned"):
+            # a program the scan could not read may contain the crate too
+            out.append(Judged(f, "nicht_zuordenbar", _evidence(pkg.files), grade,
+                              note="Nicht alle Programme konnten nach Crates durchsucht werden"))
         else:
             ev = _evidence(pkg.files) if f.type == "cargo" else []
             out.append(Judged(f, "nie_angefasst", ev, grade))

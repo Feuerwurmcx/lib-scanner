@@ -15,6 +15,8 @@ GAPS = (
     "Workloads desselben Images, die nicht im Lauf enthalten sind, wurden nicht gemessen.",
     "`kubectl exec`-Sitzungen und Zugriffe über io_uring werden nicht erfasst.",
     "Geladen heißt nicht ausgenutzt: Das Urteil gilt auf Datei- und Paketebene.",
+    "Ein Rust-Crate kann zusätzlich in einem Programm stecken, das keine Spuren davon trägt; "
+    "‚nie angefasst' gilt bei cargo nur für die gefundenen Programme.",
 )
 CANDIDATE_NOTE = "Abhängigkeiten zwischen Paketen sind nicht geprüft."
 
