@@ -139,9 +139,31 @@ def _egg_info(path, is_dir, unreadable):
     return _entry("pypi", name, version, "egg-info", files)
 
 
+def _archive(path):
+    # type: (str) -> Optional[Dict[str, Any]]
+    """A ``*.whl`` / ``*.egg`` file as a package; None if the name is not parsable.
+
+    ``<name>-<version>-<tags>.whl`` and ``<name>-<version>[-py…].egg``.
+    """
+    base = os.path.basename(path)
+    if base.endswith(".whl"):
+        parts = base[:-len(".whl")].split("-")
+        if len(parts) < 3:
+            return None
+    else:
+        parts = base[:-len(".egg")].split("-")
+        if len(parts) < 2:
+            return None
+    name, version = parts[0], parts[1]
+    if not name or not version:
+        return None
+    return _entry("pypi", name, version, "archive", [path])
+
+
 def pypi_packages(roots, skip=(), unreadable=None):
     # type: (Sequence[str], Sequence[str], Optional[List[str]]) -> List[Dict[str, Any]]
-    """Python packages found via ``*.dist-info`` / ``*.egg-info`` below ``roots``.
+    """Python packages found via ``*.dist-info`` / ``*.egg-info`` below ``roots``,
+    plus every regular ``*.whl`` / ``*.egg`` file (``source: "archive"``).
 
     One entry per (name, version, source); the files of several installations
     (e.g. two virtualenvs) are merged. If ``unreadable`` is a list, paths that
@@ -156,15 +178,8 @@ def pypi_packages(roots, skip=(), unreadable=None):
         if unreadable is not None:
             unreadable.append(exc.filename or root)
 
-    def handle(path, is_dir):
-        real = os.path.realpath(path)
-        if real in seen:
-            return
-        seen.add(real)
-        if path.endswith(".dist-info"):
-            pkg = _dist_info(path, unreadable) if is_dir else None
-        else:
-            pkg = _egg_info(path, is_dir, unreadable)
+    def add(pkg):
+        # type: (Optional[Dict[str, Any]]) -> None
         if pkg is not None:
             key = (pkg["name"], pkg["version"], pkg["source"])
             if key in found:
@@ -172,6 +187,16 @@ def pypi_packages(roots, skip=(), unreadable=None):
                 found[key]["files"] = sorted(merged)
             else:
                 found[key] = pkg
+
+    def handle(path, is_dir):
+        real = os.path.realpath(path)
+        if real in seen:
+            return
+        seen.add(real)
+        if path.endswith(".dist-info"):
+            add(_dist_info(path, unreadable) if is_dir else None)
+        else:
+            add(_egg_info(path, is_dir, unreadable))
 
     for root in roots:
         for cur, dirs, names in os.walk(root, followlinks=False, onerror=on_error):
@@ -189,6 +214,15 @@ def pypi_packages(roots, skip=(), unreadable=None):
                 full = os.path.join(cur, n)
                 if n.endswith(".egg-info") and not os.path.islink(full):
                     handle(full, False)
+                elif n.endswith((".whl", ".egg")):
+                    try:
+                        regular = stat.S_ISREG(os.lstat(full).st_mode)
+                    except OSError as exc:
+                        if exc.errno != errno.ENOENT and unreadable is not None:
+                            unreadable.append(full)
+                        continue
+                    if regular:
+                        add(_archive(full))
     return [found[k] for k in sorted(found, key=lambda k: (k[0], k[1], k[2]))]
 
 

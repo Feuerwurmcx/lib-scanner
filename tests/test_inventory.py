@@ -236,6 +236,38 @@ def test_pypi_reports_unreadable_metadata_but_not_missing(tmp_path):
     assert bad == [str(info / "METADATA")]
 
 
+def test_pypi_archives_are_packages(tmp_path):
+    bundled = tmp_path / "ensurepip" / "_bundled"
+    bundled.mkdir(parents=True)
+    whl = bundled / "pip-24.0-py3-none-any.whl"
+    whl.write_bytes(b"PK")
+    egg = tmp_path / "Old_Tool-1.2-py3.8.egg"
+    egg.write_bytes(b"PK")
+    plain = tmp_path / "bare-0.3.egg"
+    plain.write_bytes(b"PK")
+    (tmp_path / "junk.whl").write_bytes(b"PK")          # no name-version: skipped
+    (tmp_path / "-1.0-py3-none-any.whl").write_bytes(b"PK")  # empty name: skipped
+    os.symlink(str(whl), str(tmp_path / "link-9.9-py3-none-any.whl"))  # not a regular file
+    (tmp_path / "dir-1.0.egg").mkdir()                  # directory, not an archive
+    pkgs = pypi_packages([str(tmp_path)])
+    assert pkgs == [
+        {"type": "pypi", "name": "Old_Tool", "version": "1.2", "source": "archive",
+         "files": [os.path.realpath(str(egg))]},
+        {"type": "pypi", "name": "bare", "version": "0.3", "source": "archive",
+         "files": [os.path.realpath(str(plain))]},
+        {"type": "pypi", "name": "pip", "version": "24.0", "source": "archive",
+         "files": [os.path.realpath(str(whl))]},
+    ]
+
+
+def test_pypi_same_archive_package_twice_merges_files(tmp_path):
+    for d in ("a", "b"):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / "pip-24.0-py3-none-any.whl").write_bytes(b"PK")
+    (pkg,) = pypi_packages([str(tmp_path)])
+    assert pkg["source"] == "archive" and len(pkg["files"]) == 2
+
+
 # --- cargo / build_inventory -------------------------------------------------
 
 import json  # noqa: E402

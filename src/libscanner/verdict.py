@@ -15,6 +15,8 @@ MAX_EVIDENCE = 3
 
 _SO_RE = re.compile(r"\.so(\.\d+)*$")
 _PYC_RE = re.compile(r"^(.*)/__pycache__/([^/]+)\.cpython-\d+(\.opt-\d+)?\.pyc$")
+# zipimport loads code straight from these archives
+_ARCHIVE_SUFFIXES = (".whl", ".egg")
 _PYPI_SEP_RE = re.compile(r"[-_.]+")
 _RPM_EPOCH_RE = re.compile(r"^\d+:")
 _RPM_ARCH_RE = re.compile(r"\.(x86_64|aarch64|noarch)$")
@@ -115,7 +117,7 @@ class _Events:
                 # the .py (when it belongs to the package) or of the pyc itself
                 self.opened.add(mapped)
                 self.code.update((mapped, path))
-            elif is_code or path.endswith(".py"):
+            elif is_code or path.endswith(".py") or path.endswith(_ARCHIVE_SUFFIXES):
                 self.code.add(path)
 
 

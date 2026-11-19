@@ -245,3 +245,24 @@ def test_cargo_version_spelled_differently_gets_the_note():
     j = v(F("cargo", "zstd-safe", "v8.0.0"), [])
     assert j.verdict == "nicht_zuordenbar"
     assert j.note == "Version abweichend geschrieben: installiert ist 8.0.0"
+
+
+def _archive_inv():
+    inv = copy.deepcopy(INV)
+    inv["packages"].append({"type": "pypi", "name": "pip", "version": "24.0", "source": "archive",
+                            "files": ["/usr/lib64/python3.11/ensurepip/_bundled/pip-24.0-py3-none-any.whl"]})
+    inv["packages"].append({"type": "pypi", "name": "old", "version": "1.2", "source": "archive",
+                            "files": ["/opt/old-1.2-py3.8.egg"]})
+    return inv
+
+
+def test_opening_a_wheel_or_egg_counts_as_code_use():
+    inv = _archive_inv()
+    whl = "/usr/lib64/python3.11/ensurepip/_bundled/pip-24.0-py3-none-any.whl"
+    j = v(F("pypi", "pip", "24.0"), [ev(whl, "open")], inv)
+    assert (j.verdict, j.evidence) == ("geladen", [whl])
+    assert v(F("pypi", "old", "1.2"), [ev("/opt/old-1.2-py3.8.egg", "open")], inv).verdict == "geladen"
+
+
+def test_untouched_archive_package_is_nie_angefasst():
+    assert v(F("pypi", "pip", "24.0"), [], _archive_inv()).verdict == "nie_angefasst"

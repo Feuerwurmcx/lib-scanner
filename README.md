@@ -204,6 +204,11 @@ Jeder Bericht weist die ersten vier Punkte selbst aus.
   die Anwendung weiter. Andere Signale, etwa SIGHUP, erreichen sie nicht.
 - Hat ein Paket eine andere installierte Version als das Finding, lautet das
   Urteil `nicht_im_image`. Die Notiz nennt die installierte Version.
+- Python-Pakete erkennt das Inventar an `*.dist-info`, `*.egg-info` und an
+  Archiven (`*.whl`, `*.egg`, etwa in `ensurepip/_bundled`; im Inventar mit
+  der Quelle `archive`). Wird ein solches Archiv geöffnet, gilt das Paket als
+  geladen. Kopien, die ein anderes Paket in sich mitbringt (zum Beispiel
+  `pip/_vendor`), erkennt es nicht als eigene Pakete.
 - Rust-Crates findet das Werkzeug nur dort, wo das Binary Spuren des Builds
   enthält. Ein fehlendes Crate ist deshalb `nicht_zuordenbar`, nie eine
   Entwarnung.
