@@ -55,6 +55,24 @@ Das Werkzeug stuft ein, es schließt keine Findings. Die Lücke bleibt im Image.
 Der Bericht ist nach Urteil sortiert, in der Reihenfolge oben, dann nach
 Schweregrad und EPSS.
 
+## Stand
+
+Die End-to-End-Tests im Container (`pytest tests/e2e -m e2e`) und die Prüfung
+gegen echte `strace`-Ausgabe sind noch nicht gelaufen. Bis sie bestanden
+haben, dürfen die Urteile `nie_angefasst` und `nicht_im_image` nicht dazu
+benutzt werden, Findings herabzustufen.
+
+## Installation
+
+Auf dem Rechner, der `collect` und `report` ausführt, aus dem
+Wurzelverzeichnis dieses Repositorys:
+
+```
+pip install .
+```
+
+Danach steht der Befehl `lib-scanner` bereit.
+
 ## Schnellstart
 
 Alle Namen in Großbuchstaben sind Platzhalter.
@@ -136,6 +154,17 @@ Weitere Optionen von `report`:
 
 Ein vollständiges Beispiel für Jenkins steht in `Jenkinsfile.example`.
 
+## Betrieb
+
+- Die Messung bremst Programmstarts und das Öffnen von Dateien. Im Versuch
+  lag der Faktor bei einer ungünstigen Last bei etwa 2,2; das sind etwa
+  0,09 ms pro geöffneter Datei und etwa 9 ms pro Programmstart.
+- Timeouts der Probes und Speichergrenzen des gemessenen Deployments bei
+  Bedarf erhöhen.
+- Wird der Container hart beendet (Speichermangel, Ablauf der Frist beim
+  Beenden), fehlt der Rest der Messung, und der Lauf ist ungültig (siehe
+  unten). Deshalb mit frisch gestarteten Pods messen.
+
 ## Die Berichtsdateien
 
 `report` schreibt in das Verzeichnis von `--out`:
@@ -188,7 +217,8 @@ außerhalb der Entwicklung keine Abhängigkeiten.
 
 ## Grenzen
 
-Jeder Bericht weist die ersten vier Punkte selbst aus.
+Jeder Bericht weist die ersten vier Punkte immer selbst aus, die beiden
+folgenden, wenn sie auf den Lauf zutreffen.
 
 - Workloads desselben Images, die nicht im Lauf enthalten sind (weitere
   Deployments, Jobs, CronJobs), werden nicht gemessen. Der Bericht nennt, welche
@@ -196,14 +226,34 @@ Jeder Bericht weist die ersten vier Punkte selbst aus.
 - `kubectl exec`-Sitzungen und Zugriffe über `io_uring` werden nicht erfasst.
 - Geladen heißt nicht ausgenutzt. Das Urteil gilt auf Datei- und Paketebene,
   nicht auf Funktionsebene. Pakete wie `glibc` sind immer geladen.
+- Ein Rust-Crate kann zusätzlich in einem Programm stecken, das keine Spuren
+  davon trägt. `nie_angefasst` gilt bei cargo nur für die gefundenen Programme.
+  Konnte das Inventar Dateien oder Verzeichnisse nicht durchsuchen, in denen
+  ein Programm stecken kann (im Inventar unter `unscanned`), lautet das Urteil
+  bei cargo `nicht_zuordenbar` statt `nie_angefasst`.
 - Pfade, die das Inventar nicht lesen konnte, stehen im Bericht. Pakete darin
   fehlen im Inventar.
+- Exec-Lifecycle-Hooks (`postStart`, `preStop`) laufen außerhalb der Messung
+  und werden nicht erfasst. Der Bericht nennt sie.
 - Die Aussage `nie_angefasst` ist nur so gut wie die Tests. Die Testabdeckung
   steht im Bericht und warnt unter der Schwelle.
-- Der Starter ist Prozess 1 im Container und leitet nur SIGTERM und SIGINT an
-  die Anwendung weiter. Andere Signale, etwa SIGHUP, erreichen sie nicht.
-- Hat ein Paket eine andere installierte Version als das Finding, lautet das
-  Urteil `nicht_im_image`. Die Notiz nennt die installierte Version.
+- Der Starter ist Prozess 1 im Container und behandelt drei Signale: SIGTERM
+  und SIGINT leitet er an die Anwendung weiter, SIGUSR1 löst einen
+  Schnappschuss des Mitschnitts aus (für `collect`). Andere Signale, etwa
+  SIGHUP, SIGQUIT oder SIGUSR2, erreichen die Anwendung nicht.
+- Hat ein `rpm`- oder `pypi`-Paket eine andere installierte Version als das
+  Finding, lautet das Urteil `nicht_im_image`. Die Notiz nennt die installierte
+  Version. Bei `cargo` lautet es `nicht_zuordenbar`, weil das Inventar dort nie
+  vollständig ist.
+- Unterscheiden sich die Versionen nur in der Schreibweise, lautet das Urteil
+  `nicht_zuordenbar` mit der Notiz „Version abweichend geschrieben: installiert
+  ist …". Als gleich gelten Versionen, die sich nur in Leerzeichen,
+  Groß-/Kleinschreibung oder einem führenden `v` unterscheiden; bei `pypi`
+  außerdem in angehängten `.0`-Teilen (`0.6` und `0.6.0.0` wie `0.6.0`) und in
+  den Trennzeichen `-`, `_`, `.`; bei `rpm` ein Finding ohne Release (`8.0`)
+  und eine installierte Version mit Release (`8.0-1`). Wer prüft, dass es
+  dieselbe Version ist, kann das Finding von Hand einordnen; das Werkzeug gibt
+  dafür keine Entwarnung.
 - Python-Pakete erkennt das Inventar an `*.dist-info`, `*.egg-info` und an
   Archiven (`*.whl`, `*.egg`, etwa in `ensurepip/_bundled`; im Inventar mit
   der Quelle `archive`). Wird ein solches Archiv geöffnet, gilt das Paket als

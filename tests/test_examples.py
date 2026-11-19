@@ -202,3 +202,15 @@ def test_dockerignore_keeps_secrets_and_bulk_out_of_the_kit_build_context():
     for src in sources:
         top = src.split("/")[0]
         assert top not in [ln.strip("/") for ln in lines], src
+
+
+def test_readme_matches_the_report_and_names_install_status_and_signals():
+    from libscanner.report import GAPS
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    words = {3: "drei", 4: "vier", 5: "fünf"}
+    assert "die ersten %s Punkte immer" % words[len(GAPS)] in text
+    assert "\npip install .\n" in text
+    assert "## Stand" in text and "## Betrieb" in text
+    for sig in ("SIGTERM", "SIGINT", "SIGUSR1", "SIGHUP", "SIGQUIT", "SIGUSR2"):
+        assert sig in text, sig
+    assert "Version abweichend geschrieben" in text
