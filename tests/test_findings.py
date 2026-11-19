@@ -120,6 +120,7 @@ def test_fetch_follows_pagination_and_sends_token():
     assert len(seen) == 2
     for r in seen:
         assert r.get_header("Authorization") == "Token SECRET"
+        assert "Authorization" not in r.headers  # not copied by urllib on redirect
 
 
 def test_fetch_refuses_foreign_host_without_requesting():

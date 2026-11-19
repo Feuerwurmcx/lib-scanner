@@ -135,7 +135,9 @@ def fetch_findings(
         if url in seen:
             raise ValueError("pagination loop at %s" % url)
         seen.add(url)
-        request = urllib.request.Request(url, headers={"Authorization": "Token " + token})
+        request = urllib.request.Request(url)
+        # Unredirected: urllib must not copy the token onto a redirected request.
+        request.add_unredirected_header("Authorization", "Token " + token)
         response = opener(request)
         try:
             body = response.read()
