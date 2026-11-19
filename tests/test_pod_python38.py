@@ -9,7 +9,7 @@ POD_DIR = ROOT / "src" / "libscanner" / "pod"
 ALLOWED_PACKAGE = "libscanner.pod"
 # Deliberate allow-list (independent of the host interpreter); extend when a task needs more.
 STDLIB_ALLOWED = {
-    "__future__", "argparse", "ast", "collections", "contextlib", "errno", "functools", "io",
+    "__future__", "argparse", "ast", "collections", "contextlib", "csv", "errno", "functools", "io",
     "itertools", "json", "os", "re", "signal", "stat", "subprocess", "sys", "threading",
     "time", "typing",
 }
