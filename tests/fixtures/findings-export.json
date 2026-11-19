@@ -1,0 +1,37 @@
+{
+  "count": 3,
+  "next": null,
+  "previous": null,
+  "results": [
+    {
+      "id": 101,
+      "title": "CVE-2026-100290 | TEAM2 | rpm/sles/glibc:2.38-150600.14.61.1",
+      "severity": "Low",
+      "component_name": null,
+      "component_version": null,
+      "vulnerability_ids": [{"vulnerability_id": "CVE-2026-100290"}],
+      "epss_score": 0.0034,
+      "tags": ["preprod"]
+    },
+    {
+      "id": 201,
+      "title": "Sonatype-2026-010348 | TEAM1 | cargo/zstd-safe:8.0.0",
+      "severity": "High",
+      "component_name": "",
+      "component_version": "",
+      "vulnerability_ids": [{"vulnerability_id": "Sonatype-2026-010348"}],
+      "epss_score": null,
+      "tags": ["prod", "beispiel-modul"]
+    },
+    {
+      "id": 301,
+      "title": "CVE-2026-112307 | TEAM1 | pypi/sqlparse:0.6.0",
+      "severity": "Medium",
+      "component_name": "sqlparse",
+      "component_version": "0.6.0",
+      "vulnerability_ids": [{"vulnerability_id": "CVE-2026-112307"}],
+      "epss_score": "0.12",
+      "tags": ["prod"]
+    }
+  ]
+}
