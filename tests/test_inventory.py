@@ -65,6 +65,18 @@ def test_rpm_nonzero_exit_is_incomplete():
     assert rpm_packages(run=fake_rpm_exit_1) == ([], False)
 
 
+def test_rpm_empty_output_is_incomplete():
+    assert rpm_packages(run=lambda argv, **kw: _result(b"")) == ([], False)
+
+
+def test_rpm_only_ignored_packages_is_incomplete():
+    def run(argv, **kwargs):
+        if "[" in argv[-1]:
+            return _result(b"gpg-pubkey\t1-1\t(none)\n")
+        return _result(b"gpg-pubkey\t1-1\n")
+    assert rpm_packages(run=run) == ([], False)
+
+
 def test_rpm_second_call_failure_is_incomplete():
     def run(argv, **kwargs):
         if "[" in argv[-1]:

@@ -41,7 +41,11 @@ def _run_rpm(run, argv):
 
 def rpm_packages(run=subprocess.run):
     # type: (Callable) -> Tuple[List[Dict[str, Any]], bool]
-    """All installed rpm packages; second value False if rpm was unusable."""
+    """All installed rpm packages; second value False if rpm was unusable.
+
+    An rpm that exits 0 but lists no package is not a complete inventory:
+    every rpm finding would otherwise become ``nicht_im_image``.
+    """
     listing = _run_rpm(run, _RPM_LIST)
     if listing is None:
         return [], False
@@ -69,7 +73,7 @@ def rpm_packages(run=subprocess.run):
     # A package that only shows up in the file listing is still installed.
     keys.update(files)
     pkgs = [_entry("rpm", n, v, "rpmdb", files.get((n, v), [])) for n, v in sorted(keys)]
-    return pkgs, True
+    return pkgs, bool(pkgs)
 
 
 def _read_text(path, unreadable):

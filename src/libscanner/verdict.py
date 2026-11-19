@@ -18,6 +18,7 @@ _PYC_RE = re.compile(r"^(.*)/__pycache__/([^/]+)\.cpython-\d+(\.opt-\d+)?\.pyc$"
 _PYPI_SEP_RE = re.compile(r"[-_.]+")
 _RPM_EPOCH_RE = re.compile(r"^\d+:")
 _RPM_ARCH_RE = re.compile(r"\.(x86_64|aarch64|noarch)$")
+_TRAILING_ZEROS_RE = re.compile(r"(\.0)+$")
 
 
 @dataclass
@@ -41,6 +42,27 @@ def normalize_version(type: str, version: str) -> str:
     if type == "rpm":
         return _RPM_ARCH_RE.sub("", _RPM_EPOCH_RE.sub("", version))
     return version
+
+
+def _loose_version(type: str, version: str) -> str:
+    """A forgiving spelling of a version, only to detect "same version, written differently"."""
+    v = version.strip().lower()
+    if v.startswith("v"):
+        v = v[1:]
+    if type == "rpm":
+        return normalize_version("rpm", v)
+    if type == "pypi":
+        v = _TRAILING_ZEROS_RE.sub("", _PYPI_SEP_RE.sub(".", v))
+    return v
+
+
+def _same_but_spelled_differently(type: str, finding_version: str, installed: str) -> bool:
+    want = _loose_version(type, finding_version)
+    have = _loose_version(type, installed)
+    if want == have:
+        return True
+    # rpm: a finding without release matches every release of that version
+    return type == "rpm" and "-" not in want and have.split("-", 1)[0] == want
 
 
 class _Package:
@@ -125,6 +147,13 @@ def judge(findings: List[Finding], inventory: dict, events: List[dict]) -> List[
         if pkg is None:
             notes = []
             installed = versions_by_name.get((f.type, name))
+            alike = sorted(i for i in installed or ()
+                           if _same_but_spelled_differently(f.type, f.version, i))
+            if alike:
+                out.append(Judged(f, "nicht_zuordenbar",
+                                  note="Version abweichend geschrieben: installiert ist %s"
+                                  % ", ".join(alike)))
+                continue
             if installed:
                 notes.append("Installiert ist Version %s" % ", ".join(sorted(installed)))
             if complete.get(f.type) is True:

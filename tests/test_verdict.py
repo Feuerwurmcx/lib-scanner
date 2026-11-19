@@ -204,3 +204,44 @@ def test_sort_order():
     assert [j.finding.id for j in out] == ["c", "e", "d", "f", "b", "g", "a"]
     assert [j.verdict for j in out][-1] == "nie_angefasst"
     assert VERDICTS.index(out[0].verdict) <= VERDICTS.index(out[-1].verdict)
+
+
+# -- versions spelled differently: never an all-clear -------------------------
+
+@pytest.mark.parametrize("ver", ["0.6", "v0.6.0", "0.6.0.0", "0.6.0 ", "V0.6"])
+def test_pypi_version_spelled_differently_is_nicht_zuordenbar(ver):
+    j = v(F("pypi", "sqlparse", ver), [])
+    assert j.verdict == "nicht_zuordenbar"
+    assert j.note == "Version abweichend geschrieben: installiert ist 0.6.0"
+
+
+def test_pypi_pre_release_separators_are_alike():
+    inv = copy.deepcopy(INV)
+    inv["packages"].append({"type": "pypi", "name": "pre", "version": "2.0.0.rc1",
+                            "source": "dist-info", "files": ["/sp/pre.py"]})
+    for ver in ("2.0.0-rc1", "2.0.0_rc1", "2.0.0-_rc1"):
+        assert v(F("pypi", "pre", ver), [], inv).verdict == "nicht_zuordenbar"
+    assert v(F("pypi", "pre", "2.0.0-rc2"), [], inv).verdict == "nicht_im_image"
+
+
+@pytest.mark.parametrize("ver", ["0.7.0", "0.6.1", "6.0", "0.60"])
+def test_pypi_really_different_version_stays_nicht_im_image(ver):
+    assert v(F("pypi", "sqlparse", ver), []).verdict == "nicht_im_image"
+
+
+@pytest.mark.parametrize("ver", ["8.0", "1:8.0", "8.0.x86_64", " V8.0-1"])
+def test_rpm_version_without_release_or_spelled_differently(ver):
+    j = v(F("rpm", "curl", ver), [])
+    assert j.verdict == "nicht_zuordenbar"
+    assert j.note == "Version abweichend geschrieben: installiert ist 8.0-1"
+
+
+@pytest.mark.parametrize("ver", ["8.1", "8.0-2", "8"])
+def test_rpm_really_different_version_stays_nicht_im_image(ver):
+    assert v(F("rpm", "curl", ver), []).verdict == "nicht_im_image"
+
+
+def test_cargo_version_spelled_differently_gets_the_note():
+    j = v(F("cargo", "zstd-safe", "v8.0.0"), [])
+    assert j.verdict == "nicht_zuordenbar"
+    assert j.note == "Version abweichend geschrieben: installiert ist 8.0.0"
