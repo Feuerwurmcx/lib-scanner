@@ -185,3 +185,20 @@ def test_jenkinsfile_starts_with_clean_run_and_report_dirs():
     clean = text.find("rm -rf lauf bericht")
     assert clean != -1
     assert clean < text.find("kubectl apply") < text.find("lib-scanner collect")
+
+
+# --- .dockerignore -----------------------------------------------------------
+
+def test_dockerignore_keeps_secrets_and_bulk_out_of_the_kit_build_context():
+    lines = [ln.strip() for ln in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+             if ln.strip() and not ln.startswith("#")]
+    # "**/" also matches below the root (src/*.egg-info, src/**/__pycache__)
+    assert {".git", ".venv", ".superpowers", "**/__pycache__", "**/*.egg-info",
+            "**/.pytest_cache", "spike", "docs", "tests"} <= set(lines)
+    # what kit/Dockerfile copies must stay in the context
+    dockerfile = (ROOT / "kit" / "Dockerfile").read_text(encoding="utf-8")
+    sources = re.findall(r"^COPY (?!--from)(\S+) ", dockerfile, re.M)
+    assert sources
+    for src in sources:
+        top = src.split("/")[0]
+        assert top not in [ln.strip("/") for ln in lines], src

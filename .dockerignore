@@ -1,0 +1,12 @@
+# Build context of kit/Dockerfile (repository root). The kit needs only
+# kit/ and src/libscanner/. tests/e2e/Dockerfile.app uses tests/e2e as its
+# own context, so this file does not apply to it.
+.git
+.venv
+.superpowers
+**/__pycache__
+**/*.egg-info
+**/.pytest_cache
+spike
+docs
+tests
