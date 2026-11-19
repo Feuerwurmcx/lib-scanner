@@ -220,3 +220,21 @@ def test_corrupt_existing_file_marks_broken(tmp_path, proc):
     assert len(data["events"]) == 1
     r.snapshot()
     assert json.load(open(str(out)))["health"]["pipe_broken"] is True
+
+
+def test_relative_path_follows_cwd_changes(tmp_path, rec, proc):
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "libx.so").write_text("x")
+    (proc / "7").mkdir()
+    cwd = proc / "7" / "cwd"
+    os.symlink(str(tmp_path / "a"), str(cwd))
+    rec.handle(Event(7, "open", "libx.so", False))
+    os.remove(str(cwd))
+    os.symlink(str(tmp_path / "b"), str(cwd))
+    rec.handle(Event(7, "open", "libx.so", False))
+    rec.handle(Event(7, "open", "libx.so", False))
+    rec.snapshot()
+    got = entries(load(rec))
+    assert got[(os.path.realpath(str(tmp_path / "a" / "libx.so")), "open")]["count"] == 1
+    assert got[(os.path.realpath(str(tmp_path / "b" / "libx.so")), "open")]["count"] == 2

@@ -28,8 +28,8 @@ class Recorder:
         self._now = now
         self.first_exec_pid = None  # type: Optional[int]
         self._entries = {}  # type: Dict[Tuple[str, str], Dict[str, Any]]
-        # raw (pid-or-None, path, kind) -> entries to bump; [] means "skip"
-        self._cache = {}  # type: Dict[Tuple[Optional[int], str, str], List[Dict[str, Any]]]
+        # raw (cwd-or-None, path, kind) -> entries to bump; [] means "skip"
+        self._cache = {}  # type: Dict[Tuple[Optional[str], str, str], List[Dict[str, Any]]]
         self._started = self._iso(self._now())
         self._restarts = 0
         self._lines = 0
@@ -122,13 +122,22 @@ class Recorder:
     def handle(self, ev: Event) -> None:
         if ev.kind == "exec" and self.first_exec_pid is None:
             self.first_exec_pid = ev.pid
-        ckey = (None if ev.resolved else ev.pid, ev.path, ev.kind)
+        if ev.resolved:
+            cwd = None  # type: Optional[str]
+        else:
+            # cwd can change (chdir, PID reuse): read it on every relative event
+            try:
+                cwd = os.readlink("%s/%d/cwd" % (self._proc, ev.pid))
+            except OSError:
+                self._unresolved += 1
+                return
+        ckey = (cwd, ev.path, ev.kind)
         cached = self._cache.get(ckey)
         if cached is not None:
             for entry in cached:
                 entry["count"] += 1
             return
-        path = self._absolute(ev)
+        path = self._absolute(ev, cwd)
         if path is None:
             self._unresolved += 1
             return
@@ -151,13 +160,9 @@ class Recorder:
                 current = interp
         self._cache[ckey] = touched
 
-    def _absolute(self, ev: Event) -> Optional[str]:
-        if ev.resolved:
+    def _absolute(self, ev: Event, cwd: Optional[str]) -> Optional[str]:
+        if cwd is None:
             return os.path.realpath(ev.path)
-        try:
-            cwd = os.readlink("%s/%d/cwd" % (self._proc, ev.pid))
-        except OSError:
-            return None
         joined = os.path.join(cwd, ev.path)
         if not os.path.exists(joined):
             return None
