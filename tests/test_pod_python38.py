@@ -10,8 +10,8 @@ ALLOWED_PACKAGE = "libscanner.pod"
 # Deliberate allow-list (independent of the host interpreter); extend when a task needs more.
 STDLIB_ALLOWED = {
     "__future__", "argparse", "ast", "collections", "contextlib", "csv", "errno", "functools", "io",
-    "itertools", "json", "os", "re", "signal", "stat", "subprocess", "sys", "threading",
-    "time", "typing",
+    "itertools", "json", "mmap", "os", "re", "signal", "stat", "struct", "subprocess", "sys",
+    "threading", "time", "typing", "zlib",
 }
 BUILTIN_GENERICS = {"list", "dict", "tuple", "set", "frozenset", "type"}
 

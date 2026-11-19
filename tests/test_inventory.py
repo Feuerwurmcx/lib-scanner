@@ -222,3 +222,129 @@ def test_pypi_reports_unreadable_metadata_but_not_missing(tmp_path):
     bad = []
     assert pypi_packages([str(tmp_path)], unreadable=bad) == []
     assert bad == [str(info / "METADATA")]
+
+
+# --- cargo / build_inventory -------------------------------------------------
+
+import json  # noqa: E402
+
+from helpers.make_elf import make_elf  # noqa: E402
+from libscanner.pod import inventory as inv_mod  # noqa: E402
+from libscanner.pod.inventory import build_inventory, write_inventory  # noqa: E402
+
+ZSTD = b"/root/.cargo/registry/src/idx-1/zstd-safe-8.0.0/src/lib.rs"
+CTE = b"/root/.cargo/registry/src/idx-1/constant_time_eq-0.4.2/src/lib.rs"
+
+
+@pytest.fixture
+def rpm_ok(monkeypatch):
+    monkeypatch.setattr(inv_mod, "rpm_packages", lambda: ([], True))
+
+
+def test_build_inventory_shape(tmp_path, monkeypatch, rpm_ok):
+    make_dist(tmp_path / "site", "demo", "1.0", ["demo/__init__.py"])
+    (tmp_path / "bin").mkdir()
+    make_elf(tmp_path / "bin" / "tool", strings=[ZSTD, CTE])
+    inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    assert inv["schema"] == 1 and inv["complete"] == {"rpm": True, "pypi": True, "cargo": False}
+    assert set(inv["os"]) == {"id", "version_id"}
+    assert inv["unreadable"] == []
+    assert any(p["type"] == "pypi" and p["name"] == "demo" for p in inv["packages"])
+    cargo = [p for p in inv["packages"] if p["type"] == "cargo"]
+    assert [(p["name"], p["version"], p["source"]) for p in cargo] == [
+        ("constant_time_eq", "0.4.2", "pathtrace"), ("zstd-safe", "8.0.0", "pathtrace")]
+    assert cargo[0]["files"] == [os.path.realpath(str(tmp_path / "bin" / "tool"))]
+    keys = [(p["type"], p["name"], p["version"]) for p in inv["packages"]]
+    assert keys == sorted(keys)
+
+
+def test_build_inventory_rpm_unavailable_marks_incomplete(tmp_path, monkeypatch):
+    monkeypatch.setattr(inv_mod, "rpm_packages", lambda: ([], False))
+    inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    assert inv["complete"]["rpm"] is False
+
+
+def test_build_inventory_includes_rpm_packages(tmp_path, monkeypatch):
+    pkg = {"type": "rpm", "name": "glibc", "version": "1", "source": "rpmdb", "files": ["/x"]}
+    monkeypatch.setattr(inv_mod, "rpm_packages", lambda: ([pkg], True))
+    assert pkg in build_inventory(roots=[str(tmp_path)], skip=[])["packages"]
+
+
+def test_build_inventory_auditable_beats_pathtrace_and_merges_files(tmp_path, rpm_ok):
+    make_elf(tmp_path / "a", dep_v0={"packages": [{"name": "zstd-safe", "version": "8.0.0"}]})
+    make_elf(tmp_path / "b", strings=[ZSTD])
+    inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    cargo = [p for p in inv["packages"] if p["type"] == "cargo"]
+    assert len(cargo) == 1
+    assert cargo[0]["source"] == "auditable"
+    assert cargo[0]["files"] == sorted(os.path.realpath(str(tmp_path / n)) for n in ("a", "b"))
+
+
+def test_build_inventory_ignores_symlinks_and_non_regular(tmp_path, rpm_ok):
+    make_elf(tmp_path / "real", strings=[ZSTD])
+    os.symlink(str(tmp_path / "real"), str(tmp_path / "link"))
+    os.symlink(str(tmp_path), str(tmp_path / "loop"))
+    os.mkfifo(str(tmp_path / "fifo"))
+    inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    cargo = [p for p in inv["packages"] if p["type"] == "cargo"]
+    assert cargo[0]["files"] == [os.path.realpath(str(tmp_path / "real"))]
+
+
+def test_build_inventory_honours_skip(tmp_path, rpm_ok):
+    (tmp_path / "skipme").mkdir()
+    make_elf(tmp_path / "skipme" / "t", strings=[ZSTD])
+    inv = build_inventory(roots=[str(tmp_path)], skip=[str(tmp_path / "skipme")])
+    assert [p for p in inv["packages"] if p["type"] == "cargo"] == []
+
+
+def test_build_inventory_file_vanishing_is_tolerated(tmp_path, monkeypatch, rpm_ok):
+    make_elf(tmp_path / "a", strings=[ZSTD])
+    make_elf(tmp_path / "b", strings=[CTE])
+    real = inv_mod.crates_in_elf
+
+    def flaky(path):
+        if path.endswith("/a"):
+            raise FileNotFoundError(2, "gone", path)
+        return real(path)
+
+    monkeypatch.setattr(inv_mod, "crates_in_elf", flaky)
+    inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    assert [p["name"] for p in inv["packages"] if p["type"] == "cargo"] == ["constant_time_eq"]
+    assert inv["unreadable"] == []
+
+
+def test_build_inventory_reports_unreadable_dir_and_file(tmp_path, rpm_ok):
+    if os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    secret = tmp_path / "secret"
+    make_elf(secret, strings=[ZSTD])
+    os.chmod(str(locked), 0)
+    os.chmod(str(secret), 0)
+    try:
+        inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    finally:
+        os.chmod(str(locked), 0o755)
+        os.chmod(str(secret), 0o644)
+    assert inv["unreadable"] == sorted({str(locked), str(secret)})
+
+
+def test_build_inventory_reads_os_release(tmp_path, monkeypatch, rpm_ok):
+    rel = tmp_path / "os-release"
+    rel.write_text('NAME="SLES"\nID="sles"\nVERSION_ID=15.7\n# c\n')
+    monkeypatch.setattr(inv_mod, "_OS_RELEASE", str(rel))
+    assert build_inventory(roots=[], skip=[])["os"] == {"id": "sles", "version_id": "15.7"}
+    monkeypatch.setattr(inv_mod, "_OS_RELEASE", str(tmp_path / "missing"))
+    assert build_inventory(roots=[], skip=[])["os"] == {"id": "", "version_id": ""}
+
+
+def test_write_inventory_is_atomic_and_returns_inventory(tmp_path, rpm_ok):
+    root = tmp_path / "root"
+    root.mkdir()
+    make_elf(root / "t", strings=[ZSTD])
+    out = tmp_path / "inventar.json"
+    inv = write_inventory(str(out), roots=[str(root)], skip=[])
+    assert json.loads(out.read_text()) == inv
+    assert not os.path.exists(str(out) + ".tmp")
+    assert inv["packages"][0]["name"] == "zstd-safe"

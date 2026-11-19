@@ -1,12 +1,16 @@
-"""Inventory of installed packages (rpm, pypi) with the files they own.
+"""Inventory of installed packages (rpm, pypi, cargo) with the files they own.
 
 Stdlib only, Python 3.8 compatible (runs inside the pod).
 """
 import csv
 import errno
+import json
 import os
+import stat
 import subprocess
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+from libscanner.pod.elfcrates import crates_in_elf
 
 _RPM_LIST = ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"]
 _RPM_FILES = ["rpm", "-qa", "--qf", "[%{NAME}\t%{VERSION}-%{RELEASE}\t%{FILENAMES}\n]"]
@@ -182,3 +186,95 @@ def pypi_packages(roots, skip=(), unreadable=None):
                 if n.endswith(".egg-info") and not os.path.islink(full):
                     handle(full, False)
     return [found[k] for k in sorted(found, key=lambda k: (k[0], k[1], k[2]))]
+
+
+_OS_RELEASE = "/etc/os-release"
+_DEFAULT_SKIP = ("/proc", "/sys", "/dev", "/lsrec")
+
+
+def _os_info():
+    # type: () -> Dict[str, str]
+    info = {"id": "", "version_id": ""}
+    try:
+        with open(_OS_RELEASE, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return info
+    for line in text.splitlines():
+        key, sep, value = line.strip().partition("=")
+        if sep and key in ("ID", "VERSION_ID"):
+            info[key.lower()] = value.strip().strip("\"'")
+    return info
+
+
+def _cargo_packages(roots, skip, unreadable):
+    # type: (Sequence[str], Sequence[str], List[str]) -> List[Dict[str, Any]]
+    skipped = {os.path.realpath(s) for s in skip}
+    found = {}  # type: Dict[Tuple[str, str], Tuple[Set[str], Set[str]]]  # -> (sources, files)
+
+    def on_error(exc):
+        # type: (OSError) -> None
+        if exc.errno != errno.ENOENT and exc.filename:
+            unreadable.append(exc.filename)
+
+    for root in roots:
+        for cur, dirs, names in os.walk(root, followlinks=False, onerror=on_error):
+            dirs[:] = [
+                d for d in dirs
+                if not os.path.islink(os.path.join(cur, d))
+                and os.path.realpath(os.path.join(cur, d)) not in skipped
+            ]
+            for n in names:
+                full = os.path.join(cur, n)
+                try:
+                    if not stat.S_ISREG(os.lstat(full).st_mode):
+                        continue
+                    crates, source = crates_in_elf(full)
+                except OSError as exc:
+                    if exc.errno != errno.ENOENT:  # vanished files are fine
+                        unreadable.append(full)
+                    continue
+                real = os.path.realpath(full)
+                for crate in crates:
+                    sources, files = found.setdefault(crate, (set(), set()))
+                    sources.add(source)
+                    files.add(real)
+    return [
+        {
+            "type": "cargo",
+            "name": name,
+            "version": version,
+            "source": "auditable" if "auditable" in sources else "pathtrace",
+            "files": sorted(files),
+        }
+        for (name, version), (sources, files) in found.items()
+    ]
+
+
+def build_inventory(roots=("/",), skip=_DEFAULT_SKIP):
+    # type: (Sequence[str], Sequence[str]) -> Dict[str, Any]
+    """The complete ``inventar.json`` content (rpm, pypi and cargo packages)."""
+    unreadable = []  # type: List[str]
+    rpm, rpm_complete = rpm_packages()
+    pypi = pypi_packages(roots, skip, unreadable)
+    cargo = _cargo_packages(roots, skip, unreadable)
+    packages = rpm + pypi + cargo
+    packages.sort(key=lambda p: (p["type"], p["name"], p["version"]))
+    return {
+        "schema": 1,
+        "os": _os_info(),
+        "complete": {"rpm": rpm_complete, "pypi": True, "cargo": False},
+        "unreadable": sorted(set(unreadable)),
+        "packages": packages,
+    }
+
+
+def write_inventory(out_path, roots=("/",), skip=_DEFAULT_SKIP):
+    # type: (str, Sequence[str], Sequence[str]) -> Dict[str, Any]
+    """Build the inventory and write it atomically to ``out_path`` as JSON."""
+    inventory = build_inventory(roots, skip)
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(inventory, fh, ensure_ascii=False)
+    os.replace(tmp, out_path)
+    return inventory
