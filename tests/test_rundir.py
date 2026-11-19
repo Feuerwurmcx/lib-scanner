@@ -230,3 +230,22 @@ def test_invalid_restarts_is_invalid(tmp_path):
     json.dump(data, open(p, "w"))
     with pytest.raises(InvalidRun):
         load_run(str(tmp_path))
+
+
+def test_lifecycle_hooks_are_collected_once_and_default_to_empty(tmp_path):
+    pod(tmp_path, name="web-1", lifecycle_hooks=[["sh", "-c", "a"], ["/bin/stop"]])
+    pod(tmp_path, name="web-2", lifecycle_hooks=[["/bin/stop"]])
+    pod(tmp_path, name="web-3")  # older pod.json without the key
+    write_lauf(str(tmp_path), "s", ["web-1", "web-2", "web-3"])
+    assert load_run(str(tmp_path)).lifecycle_hooks == [["sh", "-c", "a"], ["/bin/stop"]]
+    other = tmp_path / "other"
+    make_run(other)
+    assert load_run(str(other)).lifecycle_hooks == []
+
+
+@pytest.mark.parametrize("hooks", ["sh -c x", [["ok"], "nope"], [[1]]])
+def test_invalid_lifecycle_hooks_are_invalid(tmp_path, hooks):
+    make_run(tmp_path, lifecycle_hooks=hooks)
+    with pytest.raises(InvalidRun) as exc:
+        load_run(str(tmp_path))
+    assert any("lifecycle_hooks" in p for p in exc.value.problems)

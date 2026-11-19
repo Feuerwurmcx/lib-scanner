@@ -151,3 +151,22 @@ def test_non_utf8_path_survives_recorder_rundir_verdict_and_report(tmp_path):
     assert rep["findings"][0]["beleg"] == [odd]
     assert "/x/\\udcff.so" in (out / "bericht.md").read_text(encoding="utf-8")
     assert "/x/\\udcff.so" in (out / "bericht.csv").read_text(encoding="utf-8")
+
+
+def test_lifecycle_hooks_are_listed_and_become_a_gap(tmp_path):
+    run = _run(tmp_path / "run", lifecycle_hooks=[["sh", "-c", "warm up"], ["/bin/stop"]])
+    rep = build_report(run, _judged(), 90, 80, [], 0)
+    assert rep["kopf"]["lifecycle_hooks"] == [["sh", "-c", "warm up"], ["/bin/stop"]]
+    gap = ("Lifecycle-Hooks laufen außerhalb der Messung und wurden nicht erfasst: "
+           "sh -c warm up; /bin/stop.")
+    assert gap in rep["kopf"]["luecken"]
+    out = tmp_path / "out"
+    write_reports(rep, str(out))
+    text = (out / "bericht.md").read_text(encoding="utf-8")
+    assert gap in text and "- Lifecycle-Hooks: sh -c warm up; /bin/stop\n" in text
+
+
+def test_no_lifecycle_gap_without_hooks(tmp_path):
+    rep = build_report(_run(tmp_path), _judged(), 90, 80, [], 0)
+    assert rep["kopf"]["lifecycle_hooks"] == []
+    assert not any("Lifecycle" in g for g in rep["kopf"]["luecken"])

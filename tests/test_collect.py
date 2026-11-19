@@ -12,8 +12,10 @@ DIGEST = "sha256:aaa"
 
 
 def k8s_pod(name, digest="sha256:aaa", probes=(), running=True, image_id=None,
-            deleting=False, container="app", http=False):
+            deleting=False, container="app", http=False, lifecycle=None):
     spec = {"name": container}
+    if lifecycle is not None:
+        spec["lifecycle"] = lifecycle
     for kind, cmd in zip(("livenessProbe", "readinessProbe", "startupProbe"), probes):
         spec[kind] = {"exec": {"command": list(cmd)}}
     if http:
@@ -308,3 +310,31 @@ def test_cli_collect_error_exits_1(tmp_path, monkeypatch, capsys):
     assert main(["collect", "--namespace", "ns", "--selector", "app=x", "--container", "app",
                  "--out", str(tmp_path / "r")]) == 1
     assert capsys.readouterr().err.strip()
+
+
+def test_lifecycle_exec_hooks_are_recorded_not_replayed(tmp_path):
+    lifecycle = {"postStart": {"exec": {"command": ["sh", "-c", "warm up"]}},
+                 "preStop": {"exec": {"command": ["/bin/stop", "--now"]}}}
+    k = FakeKubectl(pods=[k8s_pod("web-1", lifecycle=lifecycle)])
+    run(tmp_path, k)
+    meta = json.loads((tmp_path / "pods/web-1/pod.json").read_text())
+    assert meta["lifecycle_hooks"] == [["sh", "-c", "warm up"], ["/bin/stop", "--now"]]
+    assert meta["exec_probes"] == []
+    assert k.exec_calls("web-1") == ["snapshot", "inventory", "cat beobachtet.json",
+                                     "cat inventar.json"]
+
+
+def test_non_exec_lifecycle_hooks_and_none_give_empty_list(tmp_path):
+    lifecycle = {"postStart": {"httpGet": {"path": "/", "port": 80}},
+                 "preStop": {"sleep": {"seconds": 5}}}
+    run(tmp_path / "a", FakeKubectl(pods=[k8s_pod("web-1", lifecycle=lifecycle)]))
+    run(tmp_path / "b", FakeKubectl(pods=[k8s_pod("web-1")]))
+    for sub in ("a", "b"):
+        meta = json.loads((tmp_path / sub / "pods/web-1/pod.json").read_text())
+        assert meta["lifecycle_hooks"] == []
+
+
+def test_invalid_lifecycle_command_raises(tmp_path):
+    lifecycle = {"preStop": {"exec": {"command": "sh -c x"}}}
+    with pytest.raises(CollectError, match="preStop"):
+        run(tmp_path, FakeKubectl(pods=[k8s_pod("web-1", lifecycle=lifecycle)]))

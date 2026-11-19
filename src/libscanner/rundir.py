@@ -15,7 +15,7 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 SCHEMA = 1
@@ -38,6 +38,12 @@ class Run:
     health: dict
     exec_probes: List[List[str]]
     window: Tuple[str, str]
+    lifecycle_hooks: List[List[str]] = field(default_factory=list)
+
+
+def _is_command_list(value: Any) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(c, list) and all(isinstance(a, str) for a in c) for c in value)
 
 
 def _check_pod_name(name: Any) -> None:
@@ -243,11 +249,11 @@ def load_run(run_dir: str, image_digest: Optional[str] = None) -> Run:
         if not isinstance(digest, str) or not digest:
             problems.append("%s/pod.json hat keinen image_digest" % name)
             continue
-        probes = meta.get("exec_probes", [])
-        if (not isinstance(probes, list)
-                or not all(isinstance(p, list) and all(isinstance(a, str) for a in p)
-                           for p in probes)):
+        if not _is_command_list(meta.get("exec_probes", [])):
             problems.append("%s/pod.json: exec_probes ist ungültig" % name)
+            continue
+        if not _is_command_list(meta.get("lifecycle_hooks", [])):
+            problems.append("%s/pod.json: lifecycle_hooks ist ungültig" % name)
             continue
         metas.append((name, digest, meta))
 
@@ -271,7 +277,11 @@ def load_run(run_dir: str, image_digest: Optional[str] = None) -> Run:
     starts = []  # type: List[str]
     updates = []  # type: List[str]
     exec_probes = []  # type: List[List[str]]
+    lifecycle_hooks = []  # type: List[List[str]]
     for name, _digest, meta in used:
+        for hook in meta.get("lifecycle_hooks", []):
+            if hook not in lifecycle_hooks:
+                lifecycle_hooks.append(hook)
         base = os.path.join(run_dir, "pods", name)
         files = [("beobachtet.json", "app")]
         probes = meta.get("exec_probes", [])
@@ -314,4 +324,5 @@ def load_run(run_dir: str, image_digest: Optional[str] = None) -> Run:
         health=health,
         exec_probes=exec_probes,
         window=(min(starts) if starts else "", max(updates) if updates else ""),
+        lifecycle_hooks=lifecycle_hooks,
     )

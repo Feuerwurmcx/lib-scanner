@@ -32,11 +32,13 @@ def inventory(packages: Optional[List[dict]] = None, **kw) -> dict:
 
 
 def pod(run_dir, name="web-1", digest=DIGEST, events=None, inv=None, probes=None,
-        exec_probes=None, **health):
+        exec_probes=None, lifecycle_hooks=None, **health):
     events = events if events is not None else [event("/lib64/libc.so.6", count=2)]
     probes = probes or []
     meta = {"name": name, "image_digest": digest, "started": "2026-11-19T10:00:00Z",
             "exec_probes": exec_probes if exec_probes is not None else [["sh", "-c", "x"]] * len(probes)}
+    if lifecycle_hooks is not None:
+        meta["lifecycle_hooks"] = lifecycle_hooks
     write_pod(str(run_dir), meta, observation(events, **health),
               inv if inv is not None else inventory(), probes)
 

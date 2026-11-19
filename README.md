@@ -106,7 +106,10 @@ lib-scanner collect --namespace NAMESPACE --selector app=APP --container app --o
 Weitere Optionen: `--kubectl PFAD` und `--context K`. Gesammelt werden alle
 Pods, die zum Selektor passen. `collect` führt außerdem jeden Exec-Probe-Befehl
 (Liveness, Readiness, Startup) einmal selbst unter `strace` im Pod aus, weil
-der Cluster diese Befehle am Mitschnitt vorbei startet.
+der Cluster diese Befehle am Mitschnitt vorbei startet. Exec-Lifecycle-Hooks
+(`postStart`, `preStop`) startet der Cluster ebenfalls am Mitschnitt vorbei.
+Sie werden wegen ihrer Nebenwirkungen nicht nachgespielt, sondern in
+`pod.json` (`lifecycle_hooks`) festgehalten; der Bericht nennt sie als Lücke.
 
 **5. Bericht erzeugen**, mit einem Finding-Export als Datei:
 

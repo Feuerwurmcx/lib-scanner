@@ -49,6 +49,10 @@ def _candidates(judged: List[Judged]) -> List[dict]:
     return rows
 
 
+def _commands(commands: List[List[str]]) -> str:
+    return "; ".join(" ".join(c) for c in commands)
+
+
 def build_report(run: Run, judged: List[Judged], coverage: float, threshold: float,
                  tags: Sequence[str], filtered_out: int) -> dict:
     gaps = list(GAPS)
@@ -56,6 +60,10 @@ def build_report(run: Run, judged: List[Judged], coverage: float, threshold: flo
     if unreadable:
         gaps.append("%d Pfade waren für das Inventar nicht lesbar; "
                     "Pakete darin fehlen im Inventar." % len(unreadable))
+    hooks = [list(h) for h in run.lifecycle_hooks]
+    if hooks:
+        gaps.append("Lifecycle-Hooks laufen außerhalb der Messung und wurden nicht erfasst: "
+                    "%s." % _commands(hooks))
     summary = {v: 0 for v in VERDICTS}
     for j in judged:
         summary[j.verdict] += 1
@@ -70,6 +78,7 @@ def build_report(run: Run, judged: List[Judged], coverage: float, threshold: flo
             "coverage_warnung": coverage < threshold,
             "gesundheit": dict(run.health),
             "exec_probes": [list(p) for p in run.exec_probes],
+            "lifecycle_hooks": hooks,
             "filter": {"tags": list(tags), "ausgefiltert": filtered_out},
             "nicht_lesbar": unreadable,
             "luecken": gaps,
@@ -122,6 +131,8 @@ def _markdown(report: dict) -> str:
                % (g["lines"], g["unparsed"], g["unresolved"]))
     out.append("- Neustarts des Containers: %d" % g.get("restarts", 0))
     out.append("- Exec-Probes: %d" % len(kopf["exec_probes"]))
+    if kopf["lifecycle_hooks"]:
+        out.append("- Lifecycle-Hooks: %s" % _md(_commands(kopf["lifecycle_hooks"])))
     flt = kopf["filter"]
     out.append("- Filter: %s; %d Findings ausgefiltert"
                % (_md(", ".join(flt["tags"]) or "keiner"), flt["ausgefiltert"]))

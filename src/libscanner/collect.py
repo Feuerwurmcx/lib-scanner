@@ -16,6 +16,7 @@ _RUN = "/lsrec/run"
 _EXEC_TIMEOUT = 600
 _TIMEOUT = 60
 _PROBE_KEYS = ("livenessProbe", "readinessProbe", "startupProbe")
+_HOOK_KEYS = ("postStart", "preStop")
 
 
 class CollectError(Exception):
@@ -53,6 +54,16 @@ def _image_digest(image_id: Any, pod: str) -> str:
     raise CollectError("Pod %s: imageID enthält keinen sha256-Digest (%r)" % (pod, image_id))
 
 
+def _exec_command(handler: Any, pod: str, key: str) -> Optional[List[str]]:
+    """``exec.command`` of a probe or lifecycle handler; None if it is no exec handler."""
+    command = ((handler or {}).get("exec") or {}).get("command")
+    if command is None:
+        return None
+    if not isinstance(command, list) or not all(isinstance(a, str) for a in command):
+        raise CollectError("Pod %s: %s hat keinen gültigen exec.command" % (pod, key))
+    return list(command)
+
+
 def _describe_pod(item: dict, container: str) -> dict:
     name = (item.get("metadata") or {}).get("name")
     if not isinstance(name, str):
@@ -68,17 +79,21 @@ def _describe_pod(item: dict, container: str) -> dict:
         raise CollectError("Pod %s: Container %s läuft nicht" % (name, container))
     probes = []  # type: List[List[str]]
     for key in _PROBE_KEYS:
-        command = ((spec.get(key) or {}).get("exec") or {}).get("command")
-        if command is None:
-            continue
-        if not isinstance(command, list) or not all(isinstance(a, str) for a in command):
-            raise CollectError("Pod %s: %s hat keinen gültigen exec.command" % (name, key))
+        command = _exec_command(spec.get(key), name, key)
         if command and command not in probes:
-            probes.append(list(command))
+            probes.append(command)
+    # Started by the kubelet outside the strace tree like exec probes, but
+    # never replayed: hooks have side effects. The report lists them as a gap.
+    hooks = []  # type: List[List[str]]
+    for key in _HOOK_KEYS:
+        command = _exec_command((spec.get("lifecycle") or {}).get(key), name, key)
+        if command and command not in hooks:
+            hooks.append(command)
     return {"name": name,
             "image_digest": _image_digest(stat.get("imageID"), name),
             "started": running.get("startedAt") or "",
-            "exec_probes": probes}
+            "exec_probes": probes,
+            "lifecycle_hooks": hooks}
 
 
 def _json_object(raw: bytes, what: str) -> dict:
