@@ -48,7 +48,8 @@ def _check_pod_name(name: Any) -> None:
 def _write_json(path: str, data: Any) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=2)
+        # ensure_ascii: non-UTF-8 file names (lone surrogates) must not abort the write
+        json.dump(data, fh, ensure_ascii=True, indent=2)
         fh.write("\n")
 
 

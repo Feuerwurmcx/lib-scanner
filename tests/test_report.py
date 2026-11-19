@@ -122,3 +122,32 @@ def test_head_carries_lost_tail_and_restarts(tmp_path):
     out = tmp_path / "out"
     write_reports(rep, str(out))
     assert "- Neustarts des Containers: 2" in (out / "bericht.md").read_text(encoding="utf-8")
+
+
+def test_non_utf8_path_survives_recorder_rundir_verdict_and_report(tmp_path):
+    from libscanner.pod.recorder import Recorder
+    from libscanner.pod.straceparse import Event
+    from libscanner.rundir import write_lauf, write_pod
+    from libscanner.verdict import judge
+
+    odd = b"/x/\xff.so".decode("utf-8", "surrogateescape")
+    rec = Recorder(str(tmp_path / "beobachtet.json"), proc_root=str(tmp_path / "proc"))
+    rec.handle(Event(1, "open", odd, True))
+    rec.snapshot(complete=True)
+    beobachtet = json.loads((tmp_path / "beobachtet.json").read_bytes().decode("utf-8"))
+    inv = inventory([{"type": "rpm", "name": "odd", "version": "1-1", "source": "rpmdb",
+                      "files": [odd]}])
+    meta = {"name": "web-1", "image_digest": "sha256:aaaa", "started": "", "exec_probes": []}
+    run_dir = tmp_path / "run"
+    write_pod(str(run_dir), meta, beobachtet, inv, [])
+    write_lauf(str(run_dir), "app=web", ["web-1"])
+    run = load_run(str(run_dir))
+    assert [e["path"] for e in run.events] == [odd]
+    judged = judge([_finding("1", name="odd", version="1-1")], run.inventory, run.events)
+    assert judged[0].verdict == "geladen" and judged[0].evidence == [odd]
+    out = tmp_path / "out"
+    write_reports(build_report(run, judged, 90, 80, [], 0), str(out))
+    rep = json.loads((out / "bericht.json").read_text(encoding="utf-8"))
+    assert rep["findings"][0]["beleg"] == [odd]
+    assert "/x/\\udcff.so" in (out / "bericht.md").read_text(encoding="utf-8")
+    assert "/x/\\udcff.so" in (out / "bericht.csv").read_text(encoding="utf-8")

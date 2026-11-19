@@ -160,11 +160,13 @@ def _markdown(report: dict) -> str:
 
 def write_reports(report: dict, out_dir: str) -> None:
     docs = [
-        ("bericht.json", json.dumps(report, ensure_ascii=False, indent=2) + "\n"),
+        # ensure_ascii: non-UTF-8 file names (lone surrogates) stay escaped
+        ("bericht.json", json.dumps(report, ensure_ascii=True, indent=2) + "\n"),
         ("bericht.csv", _csv(report)),
         ("bericht.md", _markdown(report)),
     ]
     os.makedirs(out_dir, exist_ok=True)
     for name, text in docs:
-        with open(os.path.join(out_dir, name), "w", encoding="utf-8", newline="") as fh:
+        with open(os.path.join(out_dir, name), "w", encoding="utf-8", newline="",
+                  errors="backslashreplace") as fh:
             fh.write(text)
