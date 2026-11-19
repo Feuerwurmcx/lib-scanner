@@ -1,0 +1,222 @@
+import json
+import os
+
+import pytest
+
+from libscanner.pod.recorder import Recorder
+from libscanner.pod.straceparse import Event
+
+
+@pytest.fixture
+def proc(tmp_path):
+    p = tmp_path / "proc"
+    p.mkdir()
+    return p
+
+
+@pytest.fixture
+def rec(tmp_path, proc):
+    return Recorder(str(tmp_path / "beobachtet.json"), proc_root=str(proc), now=lambda: 1763546400.0)
+
+
+def load(rec):
+    with open(rec.out_path) as f:
+        return json.load(f)
+
+
+def entries(data):
+    return {(e["path"], e["kind"]): e for e in data["events"]}
+
+
+def test_dedup_counts_and_keeps_first(tmp_path, rec):
+    t = [1763546400.0]
+    rec._now = lambda: t[0]
+    rec.handle(Event(1, "open", "/a/libz.so.1", True))
+    t[0] += 60
+    rec.handle(Event(1, "open", "/a/libz.so.1", True))
+    rec.snapshot()
+    data = load(rec)
+    assert len(data["events"]) == 1
+    e = data["events"][0]
+    assert e["count"] == 2
+    assert e["first"] == "2025-11-19T10:00:00Z"
+    assert e["source"] == "app"
+    assert data["schema"] == 1
+
+
+def test_snapshot_is_atomic_and_valid_json(tmp_path, rec):
+    rec.handle(Event(1, "open", "/a/x", True))
+    rec.snapshot()
+    assert os.path.exists(rec.out_path)
+    json.load(open(rec.out_path))
+    assert [n for n in os.listdir(str(tmp_path)) if n.endswith(".tmp")] == []
+
+
+def test_relative_exec_resolved_via_proc_cwd(tmp_path, rec, proc):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "start.sh").write_text("echo hi\n")
+    (proc / "7").mkdir()
+    os.symlink(str(app), str(proc / "7" / "cwd"))
+    rec.handle(Event(7, "exec", "./start.sh", False))
+    rec.snapshot()
+    data = load(rec)
+    assert (os.path.realpath(str(app / "start.sh")), "exec") in entries(data)
+    assert data["health"]["unresolved"] == 0
+
+
+def test_relative_path_without_proc_is_unresolved(tmp_path, rec):
+    rec.handle(Event(99, "open", "rel.txt", False))
+    rec.snapshot()
+    data = load(rec)
+    assert data["events"] == []
+    assert data["health"]["unresolved"] == 1
+
+
+def test_relative_path_to_missing_file_is_unresolved(tmp_path, rec, proc):
+    (proc / "5").mkdir()
+    os.symlink(str(tmp_path), str(proc / "5" / "cwd"))
+    rec.handle(Event(5, "open", "nope.txt", False))
+    rec.snapshot()
+    data = load(rec)
+    assert data["events"] == []
+    assert data["health"]["unresolved"] == 1
+
+
+def test_absolute_missing_path_still_recorded(tmp_path, rec):
+    rec.handle(Event(1, "open", "/gone/away.txt", True))
+    rec.snapshot()
+    assert ("/gone/away.txt", "open") in entries(load(rec))
+
+
+def test_shebang_interpreter_counts_as_exec(tmp_path, rec):
+    (tmp_path / "bin").mkdir()
+    mysh = tmp_path / "bin" / "mysh"
+    mysh.write_bytes(b"\x7fELF")
+    script = tmp_path / "start.sh"
+    script.write_text("#!%s -e\necho hi\n" % mysh)
+    rec.handle(Event(1, "exec", str(script), True))
+    rec.snapshot()
+    got = entries(load(rec))
+    assert (os.path.realpath(str(script)), "exec") in got
+    assert (os.path.realpath(str(mysh)), "exec") in got
+    assert len(got) == 2
+
+
+def test_shebang_not_applied_to_open(tmp_path, rec):
+    script = tmp_path / "s.sh"
+    script.write_text("#!/bin/sh\n")
+    rec.handle(Event(1, "open", str(script), True))
+    rec.snapshot()
+    assert list(entries(load(rec))) == [(os.path.realpath(str(script)), "open")]
+
+
+def test_shebang_chain_and_loop_guard(tmp_path, rec):
+    binary = tmp_path / "binary"
+    binary.write_bytes(b"\x7fELF")
+    s2 = tmp_path / "s2"
+    s2.write_text("#!%s\n" % binary)
+    s1 = tmp_path / "s1"
+    s1.write_text("#!%s\n" % s2)
+    rec.handle(Event(1, "exec", str(s1), True))
+    loop = tmp_path / "loop"
+    loop.write_text("#!%s\n" % loop)
+    rec.handle(Event(1, "exec", str(loop), True))
+    rec.snapshot()
+    got = entries(load(rec))
+    for p in (s1, s2, binary, loop):
+        assert (os.path.realpath(str(p)), "exec") in got
+    assert len(got) == 4
+
+
+def test_directory_is_skipped(tmp_path, rec):
+    d = tmp_path / "somedir"
+    d.mkdir()
+    rec.handle(Event(1, "open", str(d), True))
+    rec.snapshot()
+    assert load(rec)["events"] == []
+
+
+def test_by_is_exe_of_pid(tmp_path, rec, proc):
+    (proc / "7").mkdir()
+    os.symlink("/usr/bin/python3.13", str(proc / "7" / "exe"))
+    rec.handle(Event(7, "open", "/a/one", True))
+    rec.handle(Event(8, "open", "/a/two", True))
+    rec.snapshot()
+    got = entries(load(rec))
+    assert got[("/a/one", "open")]["by"] == "/usr/bin/python3.13"
+    assert got[("/a/two", "open")]["by"] == "?"
+
+
+def test_fast_path_skips_filesystem_calls(tmp_path, rec, monkeypatch):
+    rec.handle(Event(1, "open", "/a/hot", True))
+    calls = []
+    monkeypatch.setattr(os.path, "realpath", lambda p: calls.append(p) or p)
+    monkeypatch.setattr(os.path, "isdir", lambda p: calls.append(p) or False)
+    monkeypatch.setattr(os, "readlink", lambda p: calls.append(p) or "x")
+    for _ in range(5):
+        rec.handle(Event(1, "open", "/a/hot", True))
+    assert calls == []
+    monkeypatch.undo()
+    rec.snapshot()
+    assert entries(load(rec))[("/a/hot", "open")]["count"] == 6
+
+
+def test_first_exec_pid(tmp_path, rec):
+    assert rec.first_exec_pid is None
+    rec.handle(Event(3, "open", "/a/x", True))
+    assert rec.first_exec_pid is None
+    rec.handle(Event(4, "exec", "rel", False))  # unresolvable, still the first exec
+    rec.handle(Event(5, "exec", "/bin/true", True))
+    assert rec.first_exec_pid == 4
+
+
+def test_health_counters_and_pipe_broken_sticky(tmp_path, rec):
+    rec.note_lines(10, 1)
+    rec.note_lines(5, 0)
+    rec.snapshot(strace_exit=0, pipe_broken=True)
+    rec.snapshot(complete=True)
+    data = load(rec)
+    assert data["health"]["lines"] == 15
+    assert data["health"]["unparsed"] == 1
+    assert data["health"]["pipe_broken"] is True
+    assert data["health"]["strace_exit"] is None
+    assert data["complete"] is True
+
+
+def test_restart_merges_existing_file(tmp_path, proc):
+    out = str(tmp_path / "beobachtet.json")
+    a = Recorder(out, proc_root=str(proc), now=lambda: 1763546400.0)
+    a.handle(Event(1, "open", "/a/one", True))
+    a.note_lines(10, 2)
+    a.snapshot(complete=True, pipe_broken=True)
+    b = Recorder(out, proc_root=str(proc), now=lambda: 1763550000.0)
+    b.handle(Event(1, "open", "/a/two", True))
+    b.handle(Event(1, "open", "/a/one", True))
+    b.note_lines(3, 1)
+    b.snapshot()
+    data = json.load(open(out))
+    got = entries(data)
+    assert set(got) == {("/a/one", "open"), ("/a/two", "open")}
+    assert got[("/a/one", "open")]["count"] == 2
+    assert got[("/a/one", "open")]["first"] == "2025-11-19T10:00:00Z"
+    assert data["restarts"] == 1
+    assert data["started"] == "2025-11-19T10:00:00Z"
+    assert data["complete"] is False
+    assert data["health"]["lines"] == 13
+    assert data["health"]["unparsed"] == 3
+    assert data["health"]["pipe_broken"] is True
+
+
+def test_corrupt_existing_file_marks_broken(tmp_path, proc):
+    out = tmp_path / "beobachtet.json"
+    out.write_text("{kaputt")
+    r = Recorder(str(out), proc_root=str(proc))
+    r.handle(Event(1, "open", "/a/x", True))
+    r.snapshot()
+    data = json.load(open(str(out)))
+    assert data["health"]["pipe_broken"] is True
+    assert data["restarts"] == 0
+    assert len(data["events"]) == 1
+    r.snapshot()
+    assert json.load(open(str(out)))["health"]["pipe_broken"] is True
