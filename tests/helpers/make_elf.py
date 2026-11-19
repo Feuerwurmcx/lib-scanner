@@ -40,3 +40,41 @@ def make_elf(path, dep_v0=None, strings=(), raw_dep_v0=None):
                                  len(headers), len(headers) - 1)
     with open(str(path), "wb") as fh:
         fh.write(header + body + b"".join(headers))
+
+
+PT_LOAD = 1
+PT_INTERP = 3
+
+
+def make_elf_interp(path, interp=b"/lib64/ld-linux-x86-64.so.2", elfclass=64, little=True):
+    # type: (object, Optional[bytes], int, bool) -> None
+    """ELF executable with a program header table: one PT_LOAD and, unless
+    ``interp`` is None, a PT_INTERP pointing at ``interp`` (NUL-terminated)."""
+    e = "<" if little else ">"
+    if elfclass == 64:
+        ehsize, phentsize = 64, 56
+    else:
+        ehsize, phentsize = 52, 32
+    phdrs = [(PT_LOAD, 0, 0)]
+    data = b""
+    if interp is not None:
+        data = interp + b"\x00"
+    phnum = len(phdrs) + (1 if interp is not None else 0)
+    data_off = ehsize + phnum * phentsize
+    if interp is not None:
+        phdrs.append((PT_INTERP, data_off, len(data)))
+
+    ident = b"\x7fELF" + bytes([2 if elfclass == 64 else 1, 1 if little else 2, 1]) + b"\x00" * 9
+    machine = 62 if elfclass == 64 else 3
+    if elfclass == 64:
+        header = ident + struct.pack(e + "HHIQQQIHHHHHH", 2, machine, 1, 0, ehsize, 0, 0, ehsize,
+                                     phentsize, phnum, 64, 0, 0)
+        table = b"".join(struct.pack(e + "IIQQQQQQ", t, 4, off, 0, 0, size, size, 1)
+                         for t, off, size in phdrs)
+    else:
+        header = ident + struct.pack(e + "HHIIIIIHHHHHH", 2, machine, 1, 0, ehsize, 0, 0, ehsize,
+                                     phentsize, phnum, 40, 0, 0)
+        table = b"".join(struct.pack(e + "IIIIIIII", t, off, 0, 0, size, size, 4, 1)
+                         for t, off, size in phdrs)
+    with open(str(path), "wb") as fh:
+        fh.write(header + table + data)

@@ -20,4 +20,5 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]
+addopts = "-m 'not e2e'"
 markers = ["e2e: end-to-end tests that need a cluster or container runtime"]
