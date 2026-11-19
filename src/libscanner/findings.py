@@ -114,9 +114,20 @@ def load_findings_file(path: str) -> List[Finding]:
         raise ValueError("%s: %s" % (path, exc))
 
 
-def _origin(url: str) -> Tuple[str, str]:
-    parts = urllib.parse.urlsplit(url)
-    return (parts.scheme.lower(), (parts.hostname or "").lower() + ":" + str(parts.port or ""))
+_TIMEOUT = 60
+
+
+def _next_url(base: str, next_url: str) -> str:
+    """Path and query of ``next`` on the scheme and host of ``base``.
+
+    A DefectDojo behind a TLS proxy often announces ``next`` with ``http://``;
+    the token must still only ever go to ``base``. Another host is refused.
+    """
+    b = urllib.parse.urlsplit(base)
+    n = urllib.parse.urlsplit(next_url)
+    if n.netloc and (n.hostname or "").lower() != (b.hostname or "").lower():
+        raise ValueError("refusing to follow a URL on another host: %s" % next_url)
+    return urllib.parse.urlunsplit((b.scheme, b.netloc, n.path, n.query, ""))
 
 
 def fetch_findings(
@@ -126,19 +137,16 @@ def fetch_findings(
     base = base_url.rstrip("/")
     url = "%s/api/v2/findings/?active=true&test__engagement__product=%d&limit=200" % (
         base, int(product_id))
-    base_origin = _origin(base)
     seen = set()  # type: Set[str]
     findings = []  # type: List[Finding]
     while url:
-        if _origin(url) != base_origin:
-            raise ValueError("refusing to follow a URL on another host: %s" % url)
         if url in seen:
             raise ValueError("pagination loop at %s" % url)
         seen.add(url)
         request = urllib.request.Request(url)
         # Unredirected: urllib must not copy the token onto a redirected request.
         request.add_unredirected_header("Authorization", "Token " + token)
-        response = opener(request)
+        response = opener(request, timeout=_TIMEOUT)
         try:
             body = response.read()
         finally:
@@ -152,9 +160,10 @@ def fetch_findings(
         if not isinstance(data, dict):
             raise ValueError("response from %s has an unexpected shape" % url)
         findings.extend(_to_finding(raw) for raw in _items(data))
-        url = data.get("next") or ""
-        if url and not isinstance(url, str):
+        nxt = data.get("next") or ""
+        if nxt and not isinstance(nxt, str):
             raise ValueError("'next' is not a string")
+        url = _next_url(base, nxt) if nxt else ""
     return findings
 
 

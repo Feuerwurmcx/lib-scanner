@@ -110,8 +110,9 @@ def test_fetch_follows_pagination_and_sends_token():
         "https://dd.example.test/api/v2/findings/?offset=200": {"next": None, "results": [_item(2)]},
     }
 
-    def opener(request):
+    def opener(request, timeout):
         assert isinstance(request, urllib.request.Request)
+        assert timeout == 60
         seen.append(request)
         return FakeResponse(pages[request.full_url])
 
@@ -126,7 +127,7 @@ def test_fetch_follows_pagination_and_sends_token():
 def test_fetch_refuses_foreign_host_without_requesting():
     calls = []
 
-    def opener(request):
+    def opener(request, timeout):
         calls.append(request.full_url)
         return FakeResponse({"next": "https://evil.example.test/x", "results": [_item(1)]})
 
@@ -136,16 +137,36 @@ def test_fetch_refuses_foreign_host_without_requesting():
     assert "SECRET" not in str(e.value)
 
 
-def test_fetch_refuses_scheme_change():
-    def opener(request):
-        return FakeResponse({"next": "http://dd.example.test/x", "results": []})
+def test_fetch_keeps_base_scheme_and_host_when_next_changes_scheme():
+    # a DefectDojo behind a TLS proxy announces "next" with http://
+    urls = []
 
-    with pytest.raises(ValueError):
-        fetch_findings("https://dd.example.test", "SECRET", 5, opener)
+    def opener(request, timeout):
+        urls.append(request.full_url)
+        if len(urls) == 1:
+            return FakeResponse({"next": "http://DD.example.test:8080/api/v2/findings/?offset=200",
+                                 "results": [_item(1)]})
+        return FakeResponse({"next": None, "results": [_item(2)]})
+
+    fs = fetch_findings("https://dd.example.test", "SECRET", 5, opener)
+    assert [f.id for f in fs] == ["1", "2"]
+    assert urls[1] == "https://dd.example.test/api/v2/findings/?offset=200"
+
+
+def test_fetch_relative_next_uses_base_host():
+    urls = []
+
+    def opener(request, timeout):
+        urls.append(request.full_url)
+        nxt = "/api/v2/findings/?offset=200" if len(urls) == 1 else None
+        return FakeResponse({"next": nxt, "results": [_item(len(urls))]})
+
+    assert len(fetch_findings("https://dd.example.test", "SECRET", 5, opener)) == 2
+    assert urls[1] == "https://dd.example.test/api/v2/findings/?offset=200"
 
 
 def test_fetch_detects_next_loop():
-    def opener(request):
+    def opener(request, timeout):
         return FakeResponse({"next": "https://dd.example.test/loop", "results": [_item(1)]})
 
     with pytest.raises(ValueError) as e:
@@ -159,7 +180,7 @@ def test_fetch_invalid_json_raises_without_token():
             return b"<html>"
 
     with pytest.raises(ValueError) as e:
-        fetch_findings("https://dd.example.test", "SECRET", 5, lambda r: Bad())
+        fetch_findings("https://dd.example.test", "SECRET", 5, lambda r, timeout: Bad())
     assert "SECRET" not in str(e.value)
 
 
