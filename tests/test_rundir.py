@@ -265,3 +265,94 @@ def test_invalid_unscanned_is_invalid(tmp_path, value):
     with pytest.raises(InvalidRun) as exc:
         load_run(str(tmp_path))
     assert any("unscanned" in p for p in exc.value.problems)
+
+
+# --- identity of the inventory vs. the app ----------------------------------
+
+from rundir_helpers import ident  # noqa: E402
+
+MARKER = "<Inventar lief nicht mit den Rechten der App>"
+
+
+def _ident_run(tmp_path, obs_ident, inv_ident, drop_obs=False, drop_inv=False):
+    inv = inventory(ident=inv_ident)
+    if drop_inv:
+        del inv["ident"]
+    pod(tmp_path, inv=inv, obs_extra={"ident": obs_ident})
+    if drop_obs:
+        import json as _json
+        path = tmp_path / "pods" / "web-1" / "beobachtet.json"
+        data = _json.loads(path.read_text())
+        del data["ident"]
+        path.write_text(_json.dumps(data))
+    write_lauf(str(tmp_path), "s", ["web-1"])
+    return load_run(str(tmp_path)).inventory
+
+
+def _marked(inv):
+    return MARKER in inv["unscanned"] and MARKER in inv["unreadable"]
+
+
+def test_equal_ident_has_no_marker(tmp_path):
+    inv = _ident_run(tmp_path, ident(), ident())
+    assert MARKER not in inv["unscanned"] and MARKER not in inv["unreadable"]
+
+
+def test_inventory_with_more_groups_covers_the_app(tmp_path):
+    inv = _ident_run(tmp_path, ident(groups=[1000]), ident(groups=[1000, 7]))
+    assert MARKER not in inv["unscanned"]
+
+
+def test_app_group_missing_in_inventory_is_marked(tmp_path):
+    assert _marked(_ident_run(tmp_path, ident(groups=[1000, 7]), ident(groups=[1000])))
+
+
+def test_app_gid_counts_as_a_group(tmp_path):
+    assert _marked(_ident_run(tmp_path, ident(gid=50, groups=[]), ident(gid=1000, groups=[1000])))
+
+
+def test_different_uid_is_marked(tmp_path):
+    assert _marked(_ident_run(tmp_path, ident(uid=1000), ident(uid=1001)))
+
+
+def test_inventory_root_covers_everything(tmp_path):
+    inv = _ident_run(tmp_path, ident(groups=[1000, 7]), ident(uid=0, gid=0, groups=[0]))
+    assert MARKER not in inv["unscanned"] and MARKER not in inv["unreadable"]
+
+
+def test_missing_ident_in_inventory_is_marked(tmp_path):
+    assert _marked(_ident_run(tmp_path, ident(), None, drop_inv=True))
+
+
+def test_missing_ident_in_observation_is_marked(tmp_path):
+    assert _marked(_ident_run(tmp_path, ident(), ident(), drop_obs=True))
+
+
+@pytest.mark.parametrize("bad", [
+    "x", {"uid": "1", "gid": 1, "groups": []}, {"uid": 1, "gid": 1},
+    {"uid": 1, "gid": True, "groups": []}, {"uid": 1, "gid": 1, "groups": [1, "2"]},
+    {"uid": 1, "gid": 1, "groups": "1"}, None])
+@pytest.mark.parametrize("where", ["inventar", "beobachtet"])
+def test_malformed_ident_is_invalid(tmp_path, bad, where):
+    if where == "inventar":
+        make_run(tmp_path, inv=inventory(ident=bad))
+    else:
+        make_run(tmp_path, obs_extra={"ident": bad})
+    with pytest.raises(InvalidRun) as exc:
+        load_run(str(tmp_path))
+    assert any("ident" in p for p in exc.value.problems)
+
+
+def test_marker_once_for_two_pods(tmp_path):
+    for name in ("web-1", "web-2"):
+        pod(tmp_path, name=name, inv=inventory(ident=ident(uid=5)))
+    write_lauf(str(tmp_path), "s", ["web-1", "web-2"])
+    inv = load_run(str(tmp_path)).inventory
+    assert inv["unscanned"].count(MARKER) == 1 and inv["unreadable"].count(MARKER) == 1
+
+
+def test_marker_of_one_pod_survives_merge(tmp_path):
+    pod(tmp_path, name="web-1")
+    pod(tmp_path, name="web-2", inv=inventory(ident=ident(uid=5)))
+    write_lauf(str(tmp_path), "s", ["web-1", "web-2"])
+    assert _marked(load_run(str(tmp_path)).inventory)

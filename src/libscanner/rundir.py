@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 SCHEMA = 1
 EVENT_KINDS = ("exec", "open")
+IDENT_MARKER = "<Inventar lief nicht mit den Rechten der App>"
 _POD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -102,6 +103,32 @@ def _read_json(path: str, label: str, problems: List[str],
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_ident(data: dict, label: str,
+                 problems: List[str]) -> Optional[Tuple[int, frozenset]]:
+    """The identity of a file as (uid, {gid} | groups); None if absent or invalid.
+
+    Absent is allowed (the caller treats it as "not verifiable"); present but
+    malformed is a problem.
+    """
+    if "ident" not in data:
+        return None
+    ident = data["ident"]
+    if (not isinstance(ident, dict) or not _is_int(ident.get("uid"))
+            or not _is_int(ident.get("gid")) or not isinstance(ident.get("groups"), list)
+            or not all(_is_int(g) for g in ident["groups"])):
+        problems.append("%s: 'ident' ist ungültig (erwartet uid, gid, groups als Zahlen)" % label)
+        return None
+    return ident["uid"], frozenset([ident["gid"]] + ident["groups"])
+
+
+def _covers(inv_ident: Optional[Tuple[int, frozenset]],
+            app_ident: Optional[Tuple[int, frozenset]]) -> bool:
+    """May the inventory user do everything the app user can? Unknown means no."""
+    if inv_ident is None or app_ident is None:
+        return False
+    return inv_ident[0] == 0 or (inv_ident[0] == app_ident[0] and app_ident[1] <= inv_ident[1])
 
 
 def _check_observation(data: dict, label: str, default_source: str,
@@ -287,6 +314,7 @@ def load_run(run_dir: str, image_digest: Optional[str] = None) -> Run:
             if hook not in lifecycle_hooks:
                 lifecycle_hooks.append(hook)
         base = os.path.join(run_dir, "pods", name)
+        app_ident = None  # type: Optional[Tuple[int, frozenset]]
         files = [("beobachtet.json", "app")]
         probes = meta.get("exec_probes", [])
         files += [("probe-%d.json" % n, "probe") for n in range(len(probes))]
@@ -298,6 +326,7 @@ def load_run(run_dir: str, image_digest: Optional[str] = None) -> Run:
             data = _read_json(os.path.join(base, fname), label, problems)
             if data is None:
                 continue
+            ident = _check_ident(data, label, problems)
             checked = _check_observation(data, label, default_source, problems)
             if checked is None:
                 continue
@@ -309,6 +338,7 @@ def load_run(run_dir: str, image_digest: Optional[str] = None) -> Run:
             health["lost_tail"] = health["lost_tail"] or h["lost_tail"]
             if default_source == "app":
                 health["restarts"] += h["restarts"]
+                app_ident = ident
             if isinstance(data.get("started"), str):
                 starts.append(data["started"])
             if isinstance(data.get("updated"), str):
@@ -316,6 +346,11 @@ def load_run(run_dir: str, image_digest: Optional[str] = None) -> Run:
         label = "%s/inventar.json" % name
         inv = _read_json(os.path.join(base, "inventar.json"), label, problems)
         if inv is not None and _check_inventory(inv, label, problems):
+            inv_ident = _check_ident(inv, label, problems)
+            if not _covers(inv_ident, app_ident):
+                inv = dict(inv)
+                for key in ("unscanned", "unreadable"):
+                    inv[key] = list(inv.get(key, [])) + [IDENT_MARKER]
             inventories.append(inv)
 
     if problems:

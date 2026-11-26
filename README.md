@@ -247,6 +247,14 @@ folgenden, wenn sie auf den Lauf zutreffen.
   die dieser Benutzer auch nicht ausführen darf (etwa `/etc/shadow` oder ein
   Programm mit den Rechten `rwx------` für root), zählt nicht dazu, denn die
   Anwendung kann sie als derselbe Benutzer weder starten noch laden.
+- Das Inventar muss mit demselben Benutzer und denselben Gruppen laufen wie die
+  Anwendung. Tut es das nicht (oder fehlt die Identität in den Dateien),
+  vermerkt der Bericht es, und Rust-Crate-Funde werden nicht als
+  `nie_angefasst` beurteilt.
+- Unter der Messung laufen Programme, die auf setuid-/setgid-Bits oder
+  Datei-Capabilities angewiesen sind, ohne diese Rechte (`strace` läuft als
+  normaler Benutzer). Eine Anwendung, die solche Hilfsprogramme braucht,
+  verhält sich während der Messung anders.
 - Pfade, die das Inventar nicht lesen konnte, stehen im Bericht. Pakete darin
   fehlen im Inventar.
 - Exec-Lifecycle-Hooks (`postStart`, `preStop`) laufen außerhalb der Messung

@@ -367,3 +367,26 @@ def test_unresolvable_relative_shebang_counts_unresolved(tmp_path, rec):
     data = load(rec)
     assert list(entries(data)) == [(os.path.realpath(str(script)), "exec")]
     assert data["health"]["unresolved"] == 1
+
+
+def test_snapshot_carries_ident(tmp_path, proc):
+    ident = {"uid": 1000, "gid": 1001, "groups": [5, 1001]}
+    r = Recorder(str(tmp_path / "beobachtet.json"), proc_root=str(proc), ident=ident)
+    r.snapshot()
+    assert load(r)["ident"] == ident
+
+
+def test_default_ident_is_the_real_one(tmp_path, proc):
+    r = Recorder(str(tmp_path / "beobachtet.json"), proc_root=str(proc))
+    r.snapshot()
+    assert load(r)["ident"] == {"uid": os.getuid(), "gid": os.getgid(),
+                                "groups": sorted(os.getgroups())}
+
+
+def test_restarted_recorder_writes_its_own_ident(tmp_path, proc):
+    path = str(tmp_path / "beobachtet.json")
+    Recorder(path, proc_root=str(proc), ident={"uid": 1, "gid": 1, "groups": [1]}).snapshot()
+    second = {"uid": 2, "gid": 2, "groups": [2, 3]}
+    r = Recorder(path, proc_root=str(proc), ident=second)
+    r.snapshot()
+    assert load(r)["ident"] == second

@@ -11,6 +11,7 @@ import subprocess
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from libscanner.pod.elfcrates import crates_in_elf
+from libscanner.pod.recorder import current_ident
 
 _RPM_LIST = ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"]
 # '=' repeats a single-value tag for every file; without it rpm 4.14 reports
@@ -357,6 +358,7 @@ def build_inventory(roots=("/",), skip=_DEFAULT_SKIP):
         "complete": {"rpm": rpm_complete, "pypi": True, "cargo": False},
         "unreadable": sorted(set(unreadable)),
         "unscanned": sorted(set(unscanned)),
+        "ident": current_ident(),
         "packages": packages,
     }
 

@@ -17,6 +17,11 @@ _SELF_PREFIXES = ("/proc/self/", "/proc/thread-self/")
 _PSEUDO_ROOTS = ("/proc", "/sys", "/dev")
 
 
+def current_ident() -> Dict[str, Any]:
+    """Who this process is: uid, gid and sorted supplementary groups."""
+    return {"uid": os.getuid(), "gid": os.getgid(), "groups": sorted(os.getgroups())}
+
+
 def _pseudo(path: str) -> bool:
     return any(path == root or path.startswith(root + "/") for root in _PSEUDO_ROOTS)
 
@@ -28,11 +33,14 @@ class Recorder:
         source: str = "app",
         proc_root: str = "/proc",
         now: Callable[[], float] = time.time,
+        ident: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.out_path = out_path
         self.source = source
         self._proc = proc_root
         self._now = now
+        # taken once: the starter runs as the app's user and hands its identity on
+        self._ident = dict(ident) if ident is not None else current_ident()
         self.first_exec_pid = None  # type: Optional[int]
         self._entries = {}  # type: Dict[Tuple[str, str], Dict[str, Any]]
         # raw (cwd-or-None, path, kind) -> entries to bump; [] means "skip"
@@ -118,6 +126,7 @@ class Recorder:
                 "lost_tail": self._lost_tail,
                 "strace_exit": strace_exit,
             },
+            "ident": self._ident,
             "events": list(self._entries.values()),
         }
         tmp = self.out_path + ".tmp"

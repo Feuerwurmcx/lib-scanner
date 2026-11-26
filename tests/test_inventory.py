@@ -392,6 +392,14 @@ def test_build_inventory_shape(tmp_path, monkeypatch, rpm_ok):
     assert keys == sorted(keys)
 
 
+def test_build_inventory_carries_ident(tmp_path, rpm_ok, monkeypatch):
+    monkeypatch.setattr(os, "getuid", lambda: 1000)
+    monkeypatch.setattr(os, "getgid", lambda: 1001)
+    monkeypatch.setattr(os, "getgroups", lambda: [1001, 5])
+    inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    assert inv["ident"] == {"uid": 1000, "gid": 1001, "groups": [5, 1001]}
+
+
 def test_build_inventory_rpm_unavailable_marks_incomplete(tmp_path, monkeypatch):
     monkeypatch.setattr(inv_mod, "rpm_packages", lambda: ([], False))
     inv = build_inventory(roots=[str(tmp_path)], skip=[])

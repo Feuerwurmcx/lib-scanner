@@ -197,3 +197,30 @@ def test_failed_write_leaves_no_partial_report_set(tmp_path, monkeypatch):
     monkeypatch.undo()
     write_reports(rep, str(out))
     assert sorted(os.listdir(out)) == ["bericht.csv", "bericht.json", "bericht.md"]
+
+
+def test_ident_marker_is_its_own_gap_and_not_a_path(tmp_path):
+    marker = "<Inventar lief nicht mit den Rechten der App>"
+    run = _run(tmp_path / "run", inv=inventory(unreadable=["/root", marker],
+                                               unscanned=[marker]))
+    rep = build_report(run, [], 90, 80, [], 0)
+    gaps = rep["kopf"]["luecken"]
+    assert gaps[4] == ("1 Pfade waren für das Inventar nicht lesbar; "
+                       "Pakete darin fehlen im Inventar.")
+    assert gaps[5] == ("Das Inventar lief nicht mit demselben Benutzer und denselben Gruppen "
+                       "wie die Anwendung (oder die Identität fehlt); Rust-Crates werden "
+                       "deshalb nie als ‚nie angefasst' beurteilt.")
+    assert len(gaps) == 6
+    out = tmp_path / "out"
+    write_reports(rep, str(out))
+    md = (out / "bericht.md").read_text(encoding="utf-8")
+    assert "\\<Inventar lief nicht mit den Rechten der App>" in md
+    assert "<Inventar" not in md.replace("\\<Inventar", "")
+    assert marker in json.loads((out / "bericht.json").read_text(encoding="utf-8"))["kopf"]["nicht_lesbar"]
+
+
+def test_marker_only_does_not_claim_unreadable_paths(tmp_path):
+    marker = "<Inventar lief nicht mit den Rechten der App>"
+    run = _run(tmp_path / "run", inv=inventory(unreadable=[marker], unscanned=[marker]))
+    gaps = build_report(run, [], 90, 80, [], 0)["kopf"]["luecken"]
+    assert len(gaps) == 5 and gaps[4].startswith("Das Inventar lief nicht")

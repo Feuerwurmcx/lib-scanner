@@ -59,6 +59,11 @@ def check_run(flow, report):
     inv = run.inventory
     assert inv["complete"] == {"rpm": True, "pypi": True, "cargo": False}
     assert inv["unscanned"] == [], "paths the restricted user could not scan: %s" % inv["unscanned"]
+    assert "<Inventar lief nicht mit den Rechten der App>" not in inv["unreadable"]
+    # the inventory ran as the same user as the app (the kit's restricted user)
+    app_ident = flow.last["beobachtet"]["ident"]
+    assert app_ident["uid"] == 1000 and isinstance(app_ident["groups"], list)
+    assert flow.inventory()["ident"] == app_ident
     sqlite = entry(report, "rpm", "libsqlite3-0")
     assert sqlite["beleg"] and all(os.path.basename(p).startswith("libsqlite3.so")
                                    for p in sqlite["beleg"]), sqlite["beleg"]
@@ -102,7 +107,8 @@ def test_cli_end_to_end(flow, tmp_path):
     export = tmp_path / "findings.json"
     export.write_text(json.dumps(flow.export()))
     out = tmp_path / "bericht"
-    env = dict(os.environ, PYTHONPATH=str(SRC))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+        [str(SRC)] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])))
     proc = subprocess.run([sys.executable, "-m", "libscanner.cli", "report", "--run", str(run_dir),
                            "--coverage", "94", "--out", str(out), "--findings", str(export)],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,

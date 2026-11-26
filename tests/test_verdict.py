@@ -312,6 +312,14 @@ def test_cargo_nie_angefasst_needs_every_program_scanned():
     assert v(F("rpm", "curl", "8.0-1"), [], inv).verdict == "nie_angefasst"
 
 
+def test_ident_marker_downgrades_cargo_only():
+    marker = "<Inventar lief nicht mit den Rechten der App>"
+    inv = {**_archive_inv(), "unscanned": [marker], "unreadable": [marker]}
+    assert v(F("cargo", "zstd-safe", "8.0.0"), [], inv).verdict == "nicht_zuordenbar"
+    assert v(F("rpm", "curl", "8.0-1"), [], inv).verdict == "nie_angefasst"
+    assert v(F("pypi", "pip", "24.0"), [], inv).verdict == "nie_angefasst"
+
+
 def test_unreadable_without_unscanned_keeps_cargo_nie_angefasst():
     inv = {**INV, "unreadable": ["/root"], "unscanned": []}
     assert v(F("cargo", "zstd-safe", "8.0.0"), [], inv).verdict == "nie_angefasst"

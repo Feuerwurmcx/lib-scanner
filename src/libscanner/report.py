@@ -5,7 +5,7 @@ import json
 import os
 from typing import Dict, List, Sequence, Tuple
 
-from libscanner.rundir import Run
+from libscanner.rundir import IDENT_MARKER, Run
 from libscanner.verdict import VERDICTS, Judged
 
 CSV_COLUMNS = ("urteil", "severity", "finding_id", "vuln_id", "type", "name", "version",
@@ -59,9 +59,14 @@ def build_report(run: Run, judged: List[Judged], coverage: float, threshold: flo
                  tags: Sequence[str], filtered_out: int) -> dict:
     gaps = list(GAPS)
     unreadable = list(run.inventory.get("unreadable") or [])
-    if unreadable:
+    paths = [p for p in unreadable if p != IDENT_MARKER]
+    if paths:
         gaps.append("%d Pfade waren für das Inventar nicht lesbar; "
-                    "Pakete darin fehlen im Inventar." % len(unreadable))
+                    "Pakete darin fehlen im Inventar." % len(paths))
+    if IDENT_MARKER in unreadable:
+        gaps.append("Das Inventar lief nicht mit demselben Benutzer und denselben Gruppen "
+                    "wie die Anwendung (oder die Identität fehlt); Rust-Crates werden "
+                    "deshalb nie als ‚nie angefasst' beurteilt.")
     hooks = [list(h) for h in run.lifecycle_hooks]
     if hooks:
         gaps.append("Lifecycle-Hooks laufen außerhalb der Messung und wurden nicht erfasst: "
@@ -117,7 +122,8 @@ def _csv(report: dict) -> str:
 def _md(value: object) -> str:
     text = "" if value is None else str(value)
     text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-    return text.replace("|", "\\|")
+    # "<" would start an HTML tag in rendered Markdown (the ident marker has one)
+    return text.replace("|", "\\|").replace("<", "\\<")
 
 
 def _markdown(report: dict) -> str:
