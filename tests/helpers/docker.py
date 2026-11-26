@@ -2,6 +2,7 @@
 import os
 import subprocess
 import time
+import uuid
 
 TIMEOUT = 120
 
@@ -24,10 +25,34 @@ def docker_available():
         return False
 
 
+# Every container the tests start is named lib-scanner-e2e-<uuid> and listed
+# here; remove_containers() removes them by name (also after a timeout, when a
+# --rm container may still be running).
+started = []
+
+
+def container_name():
+    name = "lib-scanner-e2e-%s" % uuid.uuid4().hex
+    started.append(name)
+    return name
+
+
+def remove_containers():
+    while started:
+        subprocess.run(["docker", "rm", "-f", started.pop()], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=TIMEOUT)
+
+
+def docker_run(*args, timeout=TIMEOUT):
+    """``docker run --rm --name lib-scanner-e2e-<uuid> ARGS``; returns stdout."""
+    return docker("run", "--rm", "--name", container_name(), *args, timeout=timeout)
+
+
 def restricted_run_argv(image, run_dir):
-    """``docker run`` prefix with the pod's restrictions and the run directory at /lsrec/run."""
+    """``docker run`` prefix with the pod's restrictions, a unique name and the
+    run directory at /lsrec/run."""
     os.chmod(str(run_dir), 0o777)  # the container user (1000) writes there
-    return ["docker", "run", "--user", "1000:1000", "--cap-drop", "ALL",
+    return ["docker", "run", "--name", container_name(), "--user", "1000:1000", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--read-only",
             "-v", "%s:/lsrec/run" % run_dir, image]
 

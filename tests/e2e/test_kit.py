@@ -3,10 +3,11 @@ read-only root filesystem, no-new-privileges)."""
 import json
 import os
 import subprocess
+import uuid
 
 import pytest
 
-from helpers.docker import TIMEOUT, docker, docker_exit_code, restricted_run_argv, wait_for
+from helpers.docker import TIMEOUT, docker, docker_exit_code, docker_run, restricted_run_argv, wait_for
 
 pytestmark = pytest.mark.e2e
 
@@ -52,8 +53,8 @@ def _dump(run_dir):
 def test_app_environment_is_untouched(app_image, run_in_kit, tmp_path):
     # Befehl schreibt Umgebung, Arbeitsverzeichnis und fd-Liste nach /lsrec/run/,
     # einmal mit "run --", einmal direkt ohne lsrec gestartet → identisch.
-    # Two run directories: a file the host deletes from a colima bind mount
-    # cannot be created again under the same name for a moment (ENOENT).
+    # Two run directories: a file the host deletes from a bind mount from the
+    # host may not be creatable again under the same name for a moment (ENOENT).
     traced_dir, direct_dir = tmp_path / "traced", tmp_path / "direct"
     traced_dir.mkdir()
     direct_dir.mkdir()
@@ -69,11 +70,13 @@ def test_app_environment_is_untouched(app_image, run_in_kit, tmp_path):
 def test_no_locale_variable_is_added(app_image, tmp_path):
     # Without any locale variable CPython would add LC_CTYPE=C.UTF-8 to its own
     # environment; the app must get the starter's start environment instead.
-    argv = restricted_run_argv(app_image, tmp_path)
-    argv[2:2] = ["--rm"]
-    traced = subprocess.run(argv + NO_LOCALE + ["python3", "/lsrec/lsrec.py", "run", "--", "env", "-0"],
+    def argv():
+        a = restricted_run_argv(app_image, tmp_path)
+        a[2:2] = ["--rm"]
+        return a
+    traced = subprocess.run(argv() + NO_LOCALE + ["python3", "/lsrec/lsrec.py", "run", "--", "env", "-0"],
                             stdout=subprocess.PIPE, timeout=TIMEOUT, check=True).stdout
-    direct = subprocess.run(argv + NO_LOCALE + ["env", "-0"],
+    direct = subprocess.run(argv() + NO_LOCALE + ["env", "-0"],
                             stdout=subprocess.PIPE, timeout=TIMEOUT, check=True).stdout
     assert sorted(traced.split(b"\0")) == sorted(direct.split(b"\0"))
     assert b"LC_CTYPE" not in traced
@@ -81,14 +84,14 @@ def test_no_locale_variable_is_added(app_image, tmp_path):
 
 def test_kit_copies_into_root_owned_volume_as_nobody(kit_image, tmp_path):
     # the init container: default CMD as uid 65534 into a root-owned 0777 emptyDir
-    volume = "lib-scanner-e2e-%d" % os.getpid()
+    volume = "lib-scanner-e2e-%s" % uuid.uuid4().hex
     restricted = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]
     docker("volume", "create", volume)
     try:
-        docker("run", "--rm", "--user", "0", "-v", "%s:/lsrec" % volume, kit_image,
+        docker_run("--user", "0", "-v", "%s:/lsrec" % volume, kit_image,
                "sh", "-c", "chown 0:0 /lsrec && chmod 0777 /lsrec")
-        docker("run", "--rm", "--user", "65534", *restricted, "-v", "%s:/lsrec" % volume, kit_image)
-        docker("run", "--rm", "--user", "1000:1000", *restricted, "-v", "%s:/lsrec" % volume, kit_image,
+        docker_run("--user", "65534", *restricted, "-v", "%s:/lsrec" % volume, kit_image)
+        docker_run("--user", "1000:1000", *restricted, "-v", "%s:/lsrec" % volume, kit_image,
                "sh", "-c", "test -r /lsrec/lsrec.py && test -x /lsrec/bin/strace "
                            "&& test -r /lsrec/libscanner/pod/run.py")
     finally:
@@ -133,11 +136,12 @@ LIST_KIT_LIBS = ("import subprocess, sys; sys.path.insert(0, '/lsrec'); "
 def test_kit_is_self_contained(app_image):
     # the app image has no strace; the kit brings every library strace needs
     # except glibc's own, which come from the app image
-    assert docker("run", "--rm", "--user", "1000:1000", app_image, "sh", "-c",
+    assert docker_run("--user", "1000:1000", app_image, "sh", "-c",
                   "command -v strace || echo none") == "none"
-    kit_libs = docker("run", "--rm", "--user", "1000:1000", app_image, "ls", "/lsrec/lib").split()
+    kit_libs = docker_run("--user", "1000:1000", app_image, "ls", "/lsrec/lib").split()
     assert kit_libs and not [n for n in kit_libs if n.startswith(GLIBC)]
-    listing = docker("run", "--rm", "--user", "1000:1000", app_image, "python3", "-c", LIST_KIT_LIBS)
+    listing = docker_run("--user", "1000:1000", app_image, "python3", "-c", LIST_KIT_LIBS)
+    from_kit = 0
     for line in listing.splitlines():
         parts = line.split()
         if len(parts) < 3 or parts[1] != "=>":
@@ -146,6 +150,8 @@ def test_kit_is_self_contained(app_image):
         assert path != "not", line
         if not name.startswith(GLIBC):
             assert path.startswith("/lsrec/lib/"), line
+            from_kit += 1
+    assert from_kit > 0, listing
 
 
 # -- what only a real run can show --------------------------------------------
@@ -210,6 +216,6 @@ def test_relative_entrypoint_that_changes_directory(app_image, run_in_kit, tmp_p
 
 def test_shebang_interpreter_is_recorded_as_exec(app_image, run_in_kit, tmp_path):
     rc = run_in_kit(app_image, ["run", "--", "/app/hello.sh"], tmp_path)
-    shell = docker("run", "--rm", app_image, "readlink", "-f", "/bin/sh")
+    shell = docker_run(app_image, "readlink", "-f", "/bin/sh")
     execs = {e["path"] for e in _observed(tmp_path)["events"] if e["kind"] == "exec"}
     assert rc == 0 and {"/app/hello.sh", shell} <= execs
