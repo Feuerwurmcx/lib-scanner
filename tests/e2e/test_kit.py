@@ -2,7 +2,6 @@
 read-only root filesystem, no-new-privileges)."""
 import json
 import os
-import re
 import subprocess
 
 import pytest
@@ -24,8 +23,9 @@ def test_records_exec_and_libs(app_image, run_in_kit, tmp_path):
     assert rc == 0 and data["complete"] is True
     assert data["health"] == {**data["health"], "unparsed": 0, "unresolved": 0, "pipe_broken": False, "strace_exit": 0}
     paths = {e["path"] for e in data["events"]}
-    # paths are realpath'd: the real file behind the soname link (libsqlite3.so.0.8.6)
-    assert any(re.match(r"libsqlite3\.so\.0(\.|$)", os.path.basename(p)) for p in paths)
+    # paths are realpath'd: the real file behind the soname link libsqlite3.so.0
+    # (libsqlite3.so.3.53.2 in the BCI image), so only the prefix is stable
+    assert any(os.path.basename(p).startswith("libsqlite3.so") for p in paths)
     assert any(e["kind"] == "exec" and "python3" in e["path"] for e in data["events"])
 
 
