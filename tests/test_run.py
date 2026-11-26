@@ -185,11 +185,15 @@ def test_signal_before_first_exec_is_forwarded_once_pid_is_known(tmp_path, start
 def test_sigusr1_snapshots_immediately(tmp_path, starter):
     ready, stop = tmp_path / "ready", tmp_path / "stop"
     p = starter(app("--ready", ready, "--until", stop, "--exit", 2), interval=1000)
+    out = tmp_path / "beobachtet.json"
     wait_for(ready)
     time.sleep(0.3)
-    assert not (tmp_path / "beobachtet.json").exists()
+    before = os.stat(str(out)).st_ino  # the snapshot written at the start
     p.send_signal(signal.SIGUSR1)
-    wait_for(tmp_path / "beobachtet.json", timeout=5)
+    deadline = time.monotonic() + 5
+    while os.stat(str(out)).st_ino == before:
+        assert time.monotonic() < deadline, "no snapshot after SIGUSR1"
+        time.sleep(0.02)
     data = observed(tmp_path)
     assert data["complete"] is False
     assert any(e["kind"] == "exec" for e in data["events"])
@@ -197,6 +201,58 @@ def test_sigusr1_snapshots_immediately(tmp_path, starter):
     stop.touch()
     rc, _ = finish(p)
     assert rc == 2 and observed(tmp_path)["complete"] is True
+
+
+def test_run_is_marked_started_before_the_first_periodic_snapshot(tmp_path, starter):
+    # a container killed hard before the first periodic snapshot must leave a
+    # trace: the next start sees "complete": false and sets lost_tail
+    ready, stop = tmp_path / "ready", tmp_path / "stop"
+    p = starter(app("--ready", ready, "--until", stop), interval=1000)
+    wait_for(ready)
+    data = observed(tmp_path)
+    assert data["complete"] is False and data["restarts"] == 0
+    p.kill()
+    p.wait(timeout=TIMEOUT)
+    stop.touch()
+    rc, _ = finish(starter(app()))
+    assert rc == 0
+    data = observed(tmp_path)
+    assert data["restarts"] == 1 and data["health"]["lost_tail"] is True
+
+
+def test_snapshot_request_takes_pending_trace_lines_first(tmp_path):
+    # collect relies on it: what strace wrote before the request is in the snapshot
+    from libscanner.pod import run
+    from libscanner.pod.recorder import Recorder
+    from libscanner.pod.straceparse import LineParser
+
+    target = tmp_path / "ziel.txt"
+    target.write_text("x")
+    out = tmp_path / "beobachtet.json"
+    tracer = run._Tracer(Recorder(str(out)), LineParser())
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    os.write(w, ('7 openat(AT_FDCWD, "%s", O_RDONLY) = 3<%s>\n' % (target, target)).encode())
+    tracer.snapshot_requested = True
+    snapshots = []
+    real_snapshot = tracer.snapshot
+
+    def snapshot(**kwargs):
+        real_snapshot(**kwargs)
+        snapshots.append(json.loads(out.read_text()))
+
+    def reap():  # strace "ends" on the second loop iteration
+        if snapshots:
+            tracer.strace_status = 0
+
+    tracer.snapshot, tracer.reap = snapshot, reap
+    try:
+        run._trace_loop(tracer, r, snapshot_interval=1000)
+    finally:
+        os.close(r)
+        os.close(w)
+    assert snapshots[0]["complete"] is False
+    assert os.path.realpath(str(target)) in {e["path"] for e in snapshots[0]["events"]}
 
 
 def test_periodic_snapshots(tmp_path, starter):

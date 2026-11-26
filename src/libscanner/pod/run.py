@@ -253,6 +253,9 @@ def run_traced(cmd, out_path, strace, source="app", snapshot_interval=15.0):
             tracer.snapshot(complete=True, strace_exit=SPAWN_FAILED, pipe_broken=True)
             return SPAWN_FAILED
         argv = list(strace) + STRACE_OPTS + ["-o", fifo, "--"] + list(cmd)
+        # "complete": false from the start: if this container is killed hard
+        # before any later snapshot, the next start still sees a lost tail
+        tracer.snapshot()
         try:
             tracer.strace_pid = os.posix_spawn(argv[0], argv, initial_environ(), setsigdef=_RESTORE_DEFAULT)
         except OSError as e:
@@ -282,13 +285,9 @@ def _trace_loop(tracer, fd, snapshot_interval):
         tracer.forward()
         if tracer.strace_status is not None:
             break
-        now = time.monotonic()
-        if tracer.snapshot_requested:
-            tracer.snapshot_requested = False
-            tracer.snapshot(pipe_broken=broken)
-        if now >= next_snapshot:
-            tracer.snapshot(pipe_broken=broken)
-            next_snapshot = now + snapshot_interval
+        # Taken before the read: the read below then has every line strace
+        # wrote before the request (the FIFO holds less than one read takes).
+        requested, tracer.snapshot_requested = tracer.snapshot_requested, False
         if eof_at is None:
             # Some systems (macOS) do not report a hang-up as readable: read anyway.
             select.select([fd], [], [], _TICK)
@@ -306,6 +305,12 @@ def _trace_loop(tracer, fd, snapshot_interval):
                 broken = True
                 log("trace stream ended but strace is still running: measurement broken")
             time.sleep(_TICK)
+        now = time.monotonic()
+        if requested:
+            tracer.snapshot(pipe_broken=broken)
+        if now >= next_snapshot:
+            tracer.snapshot(pipe_broken=broken)
+            next_snapshot = now + snapshot_interval
 
     # strace is gone: everything it wrote is in the pipe
     if eof_at is None:
