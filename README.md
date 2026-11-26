@@ -230,7 +230,9 @@ folgenden, wenn sie auf den Lauf zutreffen.
   davon trägt. `nie_angefasst` gilt bei cargo nur für die gefundenen Programme.
   Konnte das Inventar Dateien oder Verzeichnisse nicht durchsuchen, in denen
   ein Programm stecken kann (im Inventar unter `unscanned`), lautet das Urteil
-  bei cargo `nicht_zuordenbar` statt `nie_angefasst`.
+  bei cargo `nicht_zuordenbar` statt `nie_angefasst`. Eine nicht lesbare Datei
+  ohne Ausführungsrecht (etwa `/etc/shadow`) zählt nicht dazu, denn die
+  Anwendung kann sie als derselbe Benutzer weder starten noch laden.
 - Pfade, die das Inventar nicht lesen konnte, stehen im Bericht. Pakete darin
   fehlen im Inventar.
 - Exec-Lifecycle-Hooks (`postStart`, `preStop`) laufen außerhalb der Messung
@@ -249,8 +251,12 @@ folgenden, wenn sie auf den Lauf zutreffen.
   `nicht_zuordenbar` mit der Notiz „Version abweichend geschrieben: installiert
   ist …". Als gleich gelten Versionen, die sich nur in Leerzeichen,
   Groß-/Kleinschreibung oder einem führenden `v` unterscheiden; bei `pypi`
-  außerdem in angehängten `.0`-Teilen (`0.6` und `0.6.0.0` wie `0.6.0`) und in
-  den Trennzeichen `-`, `_`, `.`; bei `rpm` ein Finding ohne Release (`8.0`)
+  zählt nur der numerische Release-Teil (ohne Epoche `N!`, ohne führende und
+  angehängte Nullen): `0.6` und `0.6.0.0` wie `0.6.0`, aber auch `2.0.0-rc1`,
+  `2.0.0rc2` oder `1.0.post0` gegen `2.0.0rc1` beziehungsweise `1.0`. Ein
+  Unterschied nur in Pre-, Post-, Dev- oder lokalem Suffix gilt also als
+  Schreibweise; unterscheiden sich die Release-Zahlen (`2.1` gegen `2.0.0`),
+  bleibt es `nicht_im_image`; bei `rpm` ein Finding ohne Release (`8.0`)
   und eine installierte Version mit Release (`8.0-1`). Wer prüft, dass es
   dieselbe Version ist, kann das Finding von Hand einordnen; das Werkzeug gibt
   dafür keine Entwarnung.

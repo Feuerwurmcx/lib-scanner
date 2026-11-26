@@ -217,11 +217,44 @@ def test_pypi_version_spelled_differently_is_nicht_zuordenbar(ver):
 
 def test_pypi_pre_release_separators_are_alike():
     inv = copy.deepcopy(INV)
-    inv["packages"].append({"type": "pypi", "name": "pre", "version": "2.0.0.rc1",
+    inv["packages"].append({"type": "pypi", "name": "pre", "version": "2.0.0rc1",
                             "source": "dist-info", "files": ["/sp/pre.py"]})
-    for ver in ("2.0.0-rc1", "2.0.0_rc1", "2.0.0-_rc1"):
-        assert v(F("pypi", "pre", ver), [], inv).verdict == "nicht_zuordenbar"
-    assert v(F("pypi", "pre", "2.0.0-rc2"), [], inv).verdict == "nicht_im_image"
+    for ver in ("2.0.0-rc1", "2.0.0_rc1", "2.0.0-_rc1", "2.0.0.rc1", "2.0.0rc2", "2.0.0"):
+        j = v(F("pypi", "pre", ver), [], inv)
+        assert j.verdict == "nicht_zuordenbar"
+        assert j.note == "Version abweichend geschrieben: installiert ist 2.0.0rc1"
+    assert v(F("pypi", "pre", "2.0.1"), [], inv).verdict == "nicht_im_image"
+
+
+@pytest.mark.parametrize("finding,installed", [
+    ("2.0.0-rc1", "2.0.0rc1"),
+    ("1.0.rc1", "1.0rc1"),
+    ("2.0rc1", "2.0.0rc1"),
+    ("1.0.post0", "1.0"),
+    ("1.00", "1.0"),
+    ("1!2.0", "2.0"),
+])
+def test_pypi_pre_post_suffix_or_spelling_is_nicht_zuordenbar(finding, installed):
+    inv = copy.deepcopy(INV)
+    inv["packages"].append({"type": "pypi", "name": "pre", "version": installed,
+                            "source": "dist-info", "files": ["/sp/pre.py"]})
+    j = v(F("pypi", "pre", finding), [], inv)
+    assert j.verdict == "nicht_zuordenbar"
+    assert j.note == "Version abweichend geschrieben: installiert ist " + installed
+
+
+@pytest.mark.parametrize("finding,installed", [
+    ("2.0.1", "2.0.0"),
+    ("2.1", "2.0.0"),
+    ("abc", "1.0"),
+    ("1.0", "abc"),
+    ("", "1.0"),
+])
+def test_pypi_different_release_or_no_digits_is_nicht_im_image(finding, installed):
+    inv = copy.deepcopy(INV)
+    inv["packages"].append({"type": "pypi", "name": "pre", "version": installed,
+                            "source": "dist-info", "files": ["/sp/pre.py"]})
+    assert v(F("pypi", "pre", finding), [], inv).verdict == "nicht_im_image"
 
 
 @pytest.mark.parametrize("ver", ["0.7.0", "0.6.1", "6.0", "0.60"])
@@ -282,3 +315,10 @@ def test_cargo_nie_angefasst_needs_every_program_scanned():
 def test_unreadable_without_unscanned_keeps_cargo_nie_angefasst():
     inv = {**INV, "unreadable": ["/root"], "unscanned": []}
     assert v(F("cargo", "zstd-safe", "8.0.0"), [], inv).verdict == "nie_angefasst"
+
+
+def test_pypi_all_zero_versions_are_alike():
+    inv = copy.deepcopy(INV)
+    inv["packages"].append({"type": "pypi", "name": "zero", "version": "0.0",
+                            "source": "dist-info", "files": ["/sp/zero.py"]})
+    assert v(F("pypi", "zero", "0"), [], inv).verdict == "nicht_zuordenbar"

@@ -20,7 +20,8 @@ _ARCHIVE_SUFFIXES = (".whl", ".egg")
 _PYPI_SEP_RE = re.compile(r"[-_.]+")
 _RPM_EPOCH_RE = re.compile(r"^\d+:")
 _RPM_ARCH_RE = re.compile(r"\.(x86_64|aarch64|noarch)$")
-_TRAILING_ZEROS_RE = re.compile(r"(\.0)+$")
+_PYPI_EPOCH_RE = re.compile(r"^\d+!")
+_PYPI_RELEASE_RE = re.compile(r"[0-9.]*")
 
 
 @dataclass
@@ -54,13 +55,26 @@ def _loose_version(type: str, version: str) -> str:
     if type == "rpm":
         return normalize_version("rpm", v)
     if type == "pypi":
-        v = _TRAILING_ZEROS_RE.sub("", _PYPI_SEP_RE.sub(".", v))
+        return _pypi_release(v)
     return v
+
+
+def _pypi_release(v: str) -> str:
+    """Numeric release part only ("" if there is none): pre/post/dev/local
+    suffixes, separators, leading and trailing zeros do not count (a lone
+    ``0`` stays, so ``0`` and ``0.0`` still match)."""
+    v = _PYPI_EPOCH_RE.sub("", v)
+    parts = [int(p) for p in _PYPI_RELEASE_RE.match(v).group(0).split(".") if p]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return ".".join(map(str, parts))
 
 
 def _same_but_spelled_differently(type: str, finding_version: str, installed: str) -> bool:
     want = _loose_version(type, finding_version)
     have = _loose_version(type, installed)
+    if type == "pypi":
+        return bool(want) and want == have
     if want == have:
         return True
     # rpm: a finding without release matches every release of that version

@@ -245,14 +245,27 @@ def _os_info():
     return info
 
 
+def _can_open(path):
+    # type: (str) -> bool
+    """True if the file opens for reading (a failure after that is reachable)."""
+    try:
+        with open(path, "rb"):
+            return True
+    except OSError:
+        return False
+
+
 def _cargo_packages(roots, skip, unreadable, unscanned):
     # type: (Sequence[str], Sequence[str], List[str], List[str]) -> List[Dict[str, Any]]
     """Crates in the ELF files below ``roots``.
 
     ``unscanned`` gets every path that could hide a program the scan did not
-    see: files that could not be opened or mapped, and directories that could
-    not be listed but can be entered (files inside can still be executed by
-    path). Everything in ``unscanned`` is also added to ``unreadable``.
+    see: files that could not be opened but have an execute bit, files that
+    could not be mapped, and directories that could not be listed but can be
+    entered (files inside can still be executed by path). A file this user can
+    neither read nor execute cannot be run or loaded by the app (same user), so
+    it is only ``unreadable``. Everything in ``unscanned`` is also added to
+    ``unreadable``.
     """
     skipped = {os.path.realpath(s) for s in skip}
     found = {}  # type: Dict[Tuple[str, str], Tuple[Set[str], Set[str]]]  # -> (sources, files)
@@ -274,13 +287,15 @@ def _cargo_packages(roots, skip, unreadable, unscanned):
             for n in names:
                 full = os.path.join(cur, n)
                 try:
-                    if not stat.S_ISREG(os.lstat(full).st_mode):
+                    mode = os.lstat(full).st_mode
+                    if not stat.S_ISREG(mode):
                         continue
                     crates, source = crates_in_elf(full)
                 except OSError as exc:
                     if exc.errno != errno.ENOENT:  # vanished files are fine
                         unreadable.append(full)
-                        unscanned.append(full)
+                        if mode & 0o111 or _can_open(full):
+                            unscanned.append(full)
                     continue
                 real = os.path.realpath(full)
                 for crate in crates:

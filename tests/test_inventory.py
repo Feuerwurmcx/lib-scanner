@@ -372,9 +372,37 @@ def test_build_inventory_reports_unreadable_dir_and_file(tmp_path, rpm_ok):
         os.chmod(str(locked), 0o755)
         os.chmod(str(secret), 0o644)
     assert inv["unreadable"] == sorted({str(locked), str(secret)})
-    # the unreadable file could be an unscanned program; the 0o000 directory
-    # can neither be listed nor entered, so nothing in it can be executed
-    assert inv["unscanned"] == [str(secret)]
+    # neither the 0o000 file nor the 0o000 directory can be executed or loaded
+    # by this user, so nothing could hide there: unreadable, but not unscanned
+    assert inv["unscanned"] == []
+
+
+def test_build_inventory_unreadable_file_without_exec_bit_is_not_unscanned(tmp_path, rpm_ok):
+    if os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    shadow = tmp_path / "shadow"
+    shadow.write_text("x")
+    os.chmod(str(shadow), 0)
+    try:
+        inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    finally:
+        os.chmod(str(shadow), 0o644)
+    assert inv["unreadable"] == [str(shadow)]
+    assert inv["unscanned"] == []
+
+
+def test_build_inventory_unreadable_file_with_exec_bit_is_unscanned(tmp_path, rpm_ok):
+    if os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    prog = tmp_path / "prog"
+    make_elf(prog, strings=[ZSTD])
+    os.chmod(str(prog), 0o111)  # executable but not readable
+    try:
+        inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    finally:
+        os.chmod(str(prog), 0o755)
+    assert inv["unreadable"] == [str(prog)]
+    assert inv["unscanned"] == [str(prog)]
 
 
 def test_build_inventory_searchable_but_unlistable_dir_is_unscanned(tmp_path, rpm_ok):
@@ -405,6 +433,21 @@ def test_build_inventory_mmap_failure_is_unscanned(tmp_path, monkeypatch, rpm_ok
     inv = build_inventory(roots=[str(tmp_path)], skip=[])
     assert inv["unscanned"] == [str(tmp_path / "big")]
     assert inv["unreadable"] == [str(tmp_path / "big")]
+
+
+def test_build_inventory_mmap_failure_is_unscanned_even_without_exec_bit(tmp_path, monkeypatch, rpm_ok):
+    import errno
+    import mmap
+    big = tmp_path / "big"
+    make_elf(big, strings=[ZSTD])
+    os.chmod(str(big), 0o644)
+
+    def failing(*args, **kwargs):
+        raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    monkeypatch.setattr(mmap, "mmap", failing)
+    inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    assert inv["unscanned"] == [str(big)]
 
 
 def test_build_inventory_nothing_unscanned(tmp_path, rpm_ok):
