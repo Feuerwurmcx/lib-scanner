@@ -118,3 +118,31 @@ def test_inventory_lists_rpm_packages(app_image, run_in_kit, tmp_path):
     assert rc == 0 and inv["complete"]["rpm"] is True
     sqlite = [p for p in inv["packages"] if p["type"] == "rpm" and p["name"] == "libsqlite3-0"]
     assert sqlite and sqlite[0]["files"]
+
+
+GLIBC = ("libc.so", "libm.so", "libpthread.so", "libdl.so", "librt.so", "libresolv.so",
+         "libutil.so", "libanl.so", "libmvec.so", "libnsl.so.1", "libthread_db.so", "ld-linux")
+# how lsrec starts strace (through the loader with --library-path), asked to
+# list the libraries it would load instead of running strace
+LIST_KIT_LIBS = ("import subprocess, sys; sys.path.insert(0, '/lsrec'); "
+                 "from libscanner.pod.main import strace_command; "
+                 "cmd = strace_command('/lsrec'); assert len(cmd) == 4, cmd; "
+                 "sys.exit(subprocess.run(cmd[:3] + ['--list', cmd[3]]).returncode)")
+
+
+def test_kit_is_self_contained(app_image):
+    # the app image has no strace; the kit brings every library strace needs
+    # except glibc's own, which come from the app image
+    assert docker("run", "--rm", "--user", "1000:1000", app_image, "sh", "-c",
+                  "command -v strace || echo none") == "none"
+    kit_libs = docker("run", "--rm", "--user", "1000:1000", app_image, "ls", "/lsrec/lib").split()
+    assert kit_libs and not [n for n in kit_libs if n.startswith(GLIBC)]
+    listing = docker("run", "--rm", "--user", "1000:1000", app_image, "python3", "-c", LIST_KIT_LIBS)
+    for line in listing.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[1] != "=>":
+            continue
+        name, path = parts[0], parts[2]
+        assert path != "not", line
+        if not name.startswith(GLIBC):
+            assert path.startswith("/lsrec/lib/"), line

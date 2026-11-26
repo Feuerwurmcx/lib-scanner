@@ -7,15 +7,25 @@ FROM ${BASE} AS build
 RUN zypper --non-interactive install --no-recommends strace \
  && zypper clean --all
 
+# ldd writes to a file first: its failure stops the build (in a pipeline only
+# the last command's status would count). Parsed with the shell alone: the
+# base image has no awk. glibc's own libraries stay out of the kit: the app
+# image brings its glibc, and mixing two glibc versions in one process breaks.
 RUN set -eu; \
     mkdir -p /kit/bin /kit/lib /kit/libscanner/pod; \
     cp "$(command -v strace)" /kit/bin/strace; \
-    ldd /kit/bin/strace | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | while read -r lib; do \
-        case "$(basename "$lib")" in \
-            libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|libresolv.so*|ld-linux*) ;; \
-            *) cp -L "$lib" /kit/lib/ ;; \
+    ldd /kit/bin/strace > /tmp/ldd.txt; \
+    if grep -q "not found" /tmp/ldd.txt; then cat /tmp/ldd.txt >&2; exit 1; fi; \
+    while read -r name arrow lib rest; do \
+        [ "$arrow" = "=>" ] || continue; \
+        case "$lib" in /*) ;; *) echo "unexpected ldd line: $name $arrow $lib" >&2; exit 1 ;; esac; \
+        case "$name" in \
+            libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|libresolv.so*|libutil.so*|\
+            libanl.so*|libmvec.so*|libnsl.so.1|libthread_db.so*|ld-linux*) ;; \
+            *) cp -L "$lib" "/kit/lib/$name" ;; \
         esac; \
-    done
+    done < /tmp/ldd.txt; \
+    rm /tmp/ldd.txt
 
 COPY kit/lsrec.py /kit/lsrec.py
 COPY src/libscanner/__init__.py /kit/libscanner/__init__.py
