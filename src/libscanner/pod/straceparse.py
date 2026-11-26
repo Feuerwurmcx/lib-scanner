@@ -212,6 +212,14 @@ class LineParser:
             return None
         return self._call(pid, name, rest, c.end())
 
+    def pending_execs(self) -> int:
+        """Exec calls of a thread still waiting for their "superseded" line.
+
+        At the end of the stream each one is a program that ran but was never
+        confirmed. Calls that simply never returned are not counted.
+        """
+        return len(self._changed)
+
     def _superseded(self, pid: int, thread: int) -> Optional[Event]:
         """Thread ``thread`` exec'd successfully and continues as ``pid``."""
         text = self._changed.pop(pid, None)

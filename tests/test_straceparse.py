@@ -361,3 +361,17 @@ def test_real_call_unfinished_when_the_process_ends():
         assert any(l.endswith("<unfinished ...>") for l in lines), name
         assert p.unparsed == 0 and p._pending == {}, name
         assert not any("fifo" in e.path for e in ev), name
+
+
+def test_exec_with_pid_changed_but_no_superseded_is_reported_as_pending():
+    p, ev = feed_all(['15 execve("/usr/bin/true", ["true"], 0x7 /* 1 var */ <pid changed to 14 ...>'])
+    assert ev == [] and p.unparsed == 0
+    assert p.pending_execs() == 1
+    p.feed('14 +++ superseded by execve in pid 15 +++')
+    assert p.pending_execs() == 0
+
+
+def test_unfinished_call_that_never_returned_is_not_a_pending_exec():
+    p, _ = feed_all(['15 execve("/usr/bin/true", ["true"], 0x7 /* 1 var */ <unfinished ...>',
+                     '16 openat(AT_FDCWD, "/etc/hosts", O_RDONLY <unfinished ...>'])
+    assert p.pending_execs() == 0

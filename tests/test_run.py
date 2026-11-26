@@ -255,6 +255,46 @@ def test_snapshot_request_takes_pending_trace_lines_first(tmp_path):
     assert os.path.realpath(str(target)) in {e["path"] for e in snapshots[0]["events"]}
 
 
+def _loop_over(tmp_path, data):
+    """Run _trace_loop over ``data`` (strace ends on the second iteration)."""
+    from libscanner.pod import run
+    from libscanner.pod.recorder import Recorder
+    from libscanner.pod.straceparse import LineParser
+
+    out = tmp_path / "beobachtet.json"
+    tracer = run._Tracer(Recorder(str(out)), LineParser())
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    os.write(w, data)
+    rounds = []
+
+    def reap():
+        rounds.append(1)
+        if len(rounds) > 1:
+            tracer.strace_status = 0
+
+    tracer.reap = reap
+    try:
+        run._trace_loop(tracer, r, snapshot_interval=1000)
+    finally:
+        os.close(r)
+        os.close(w)
+    return json.loads(out.read_text())
+
+
+def test_exec_never_confirmed_counts_as_unparsed_at_end_of_stream(tmp_path):
+    # "<pid changed ...>" without the following "superseded": a program ran,
+    # but which one is not certain
+    data = _loop_over(tmp_path, b'15 execve("/usr/bin/true", ["true"], 0x7 /* 1 var */ '
+                                b'<pid changed to 14 ...>\n')
+    assert data["complete"] is True and data["health"]["unparsed"] == 1
+
+
+def test_call_that_never_returned_is_not_unparsed_at_end_of_stream(tmp_path):
+    data = _loop_over(tmp_path, b'16 openat(AT_FDCWD, "/etc/hosts", O_RDONLY <unfinished ...>\n')
+    assert data["complete"] is True and data["health"]["unparsed"] == 0
+
+
 def test_periodic_snapshots(tmp_path, starter):
     ready, stop = tmp_path / "ready", tmp_path / "stop"
     out = tmp_path / "beobachtet.json"

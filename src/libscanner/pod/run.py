@@ -199,6 +199,17 @@ class _Tracer:
         self.noted_lines = self.parser.lines
         self.noted_unparsed = self.parser.unparsed
 
+    def end_of_stream(self):
+        # type: () -> None
+        """Process the last partial line; count exec calls never confirmed."""
+        self.flush_partial()
+        lost = self.parser.pending_execs()
+        if lost:
+            log("%d exec call(s) of a thread never confirmed by strace" % lost)
+            self.parser.unparsed += lost
+            self.rec.note_lines(0, lost)
+            self.noted_unparsed = self.parser.unparsed
+
     def _first_exec(self, ev):
         # type: (Event) -> Event
         if (ev.kind != "exec" or ev.resolved or self.start_cwd is None
@@ -316,7 +327,7 @@ def _trace_loop(tracer, fd, snapshot_interval):
     if eof_at is None:
         while tracer.read(fd):
             pass
-    tracer.flush_partial()
+    tracer.end_of_stream()
     tracer.forward()
     status = tracer.strace_status
     if os.WIFSIGNALED(status):
