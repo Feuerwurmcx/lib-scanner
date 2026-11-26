@@ -3,7 +3,7 @@
 Stdlib only, Python 3.8 compatible (runs inside the pod).
 """
 import re
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 Event = NamedTuple("Event", [("pid", int), ("kind", str), ("path", str), ("resolved", bool)])
 
@@ -11,6 +11,10 @@ _PID_RE = re.compile(r"^(\d+)\s+(.*)$")
 _CALL_RE = re.compile(r"^(\w+)\(")
 _RESUMED_RE = re.compile(r"^<\.\.\. (\w+) resumed>(.*)$")
 _UNFINISHED = "<unfinished ...>"
+# an exec from a non-main thread: the call line ends with this marker (without
+# -z), the leader then reports "superseded" under the new (leader's) pid
+_PID_CHANGED_RE = re.compile(r"\s*<pid changed to (\d+) \.\.\.>$")
+_SUPERSEDED_RE = re.compile(r"^\+\+\+ superseded by execve in pid (\d+) \+\+\+$")
 
 # syscall -> (kind, index of the path argument)
 _TRACKED = {
@@ -155,6 +159,10 @@ class LineParser:
         self.lines = 0
         self.unparsed = 0
         self._pending = {}  # type: Dict[int, str]
+        # exec calls of a thread, by the pid they continue under
+        self._changed = {}  # type: Dict[int, str]
+        # pids whose next "<... execve resumed>" belongs to a superseded exec
+        self._swallow = set()  # type: Set[int]
 
     def feed(self, line: str) -> Optional[Event]:
         self.lines += 1
@@ -167,17 +175,27 @@ class LineParser:
             return None
         pid = int(m.group(1))
         rest = m.group(2)
-        if rest.startswith("+++") or rest.startswith("---"):
+        if rest.startswith("+++"):
+            s = _SUPERSEDED_RE.match(rest)
+            return self._superseded(pid, int(s.group(1))) if s else None
+        if rest.startswith("---"):
             return None
         r = _RESUMED_RE.match(rest)
         if r:
             if r.group(1) not in _TRACKED:
+                return None
+            if pid in self._swallow and _TRACKED[r.group(1)][0] == "exec":
+                # result of an exec already taken from "superseded" (strace
+                # prints a garbage error number here)
+                self._swallow.discard(pid)
                 return None
             prefix = self._pending.pop(pid, None)
             if prefix is None:
                 self.unparsed += 1
                 return None
             rest = prefix + r.group(2)
+        else:
+            self._swallow.discard(pid)
         c = _CALL_RE.match(rest)
         if not c:
             self.unparsed += 1
@@ -188,7 +206,28 @@ class LineParser:
         if rest.endswith(_UNFINISHED):
             self._pending[pid] = rest[: -len(_UNFINISHED)]
             return None
+        changed = _PID_CHANGED_RE.search(rest)
+        if changed and _TRACKED[name][0] == "exec":
+            self._changed[int(changed.group(1))] = rest[:changed.start()]
+            return None
         return self._call(pid, name, rest, c.end())
+
+    def _superseded(self, pid: int, thread: int) -> Optional[Event]:
+        """Thread ``thread`` exec'd successfully and continues as ``pid``."""
+        text = self._changed.pop(pid, None)
+        if text is None:
+            pending = self._pending.get(thread)
+            c = _CALL_RE.match(pending) if pending is not None else None
+            if c and _TRACKED[c.group(1)][0] == "exec":
+                text = self._pending.pop(thread)
+        if text is None:
+            # A program was started, but the trace does not say which one
+            # (with -z strace prints no line for an exec from a thread).
+            self.unparsed += 1
+            return None
+        self._swallow.add(pid)
+        c = _CALL_RE.match(text)
+        return self._call(pid, c.group(1), text + ") = 0", c.end())
 
     def _call(self, pid: int, name: str, text: str, argstart: int) -> Optional[Event]:
         args, end, closed = _scan_args(text, argstart)
@@ -224,4 +263,8 @@ class LineParser:
                 self.unparsed += 1
                 return None
             return Event(pid, kind, fdpath, True)
+        elif name == "execveat" and not path.startswith("/"):
+            dirpath = _decoration(args[0])
+            if dirpath is not None:
+                return Event(pid, kind, dirpath.rstrip("/") + "/" + path, True)
         return Event(pid, kind, path, path.startswith("/"))

@@ -1,0 +1,16 @@
+43    execve("./script.sh", ["./script.sh"], 0xffffcc126ae8 /* 12 vars */) = 0
+43    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
+43    openat(AT_FDCWD, "/lib64/libreadline.so.7", O_RDONLY|O_CLOEXEC) = 3</lib64/libreadline.so.7.0>
+43    openat(AT_FDCWD, "/lib64/libdl.so.2", O_RDONLY|O_CLOEXEC) = 3</lib64/libdl.so.2>
+43    openat(AT_FDCWD, "/lib64/libc.so.6", O_RDONLY|O_CLOEXEC) = 3</lib64/libc.so.6>
+43    openat(AT_FDCWD, "/lib64/libtinfo.so.6", O_RDONLY|O_CLOEXEC) = 3</lib64/libtinfo.so.6.1>
+43    openat(AT_FDCWD, "/etc/nsswitch.conf", O_RDONLY|O_CLOEXEC) = 3</etc/nsswitch.conf>
+43    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
+43    openat(AT_FDCWD, "/lib64/libnss_compat.so.2", O_RDONLY|O_CLOEXEC) = 3</lib64/libnss_compat.so.2>
+43    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
+43    openat(AT_FDCWD, "/etc/passwd", O_RDONLY|O_CLOEXEC) = 3</etc/passwd>
+43    openat(AT_FDCWD, "./script.sh", O_RDONLY) = 3</tmp/w/script.sh>
+43    execve("/usr/bin/cat", ["cat", "/etc/hostname"], 0xba6e4fa61530 /* 12 vars */) = 0
+43    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
+43    openat(AT_FDCWD, "/lib64/libc.so.6", O_RDONLY|O_CLOEXEC) = 3</lib64/libc.so.6>
+43    openat(AT_FDCWD, "/etc/hostname", O_RDONLY) = 3</etc/hostname>

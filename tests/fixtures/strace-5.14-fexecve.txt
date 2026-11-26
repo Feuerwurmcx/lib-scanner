@@ -1,0 +1,6 @@
+31    execve("/usr/local/bin/python3", ["python3", "-c", "import os; fd=os.open('/usr/bin/true',os.O_RDONLY); os.execve(fd,['true'],{})"], 0xffffe90ec848 /* 12 vars */) = 0
+31    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
+31    openat(AT_FDCWD, "/usr/lib/python3.11/site-packages/_distutils_hack/__init__.py", O_RDONLY|O_CLOEXEC) = 4</usr/lib/python3.11/site-packages/_distutils_hack/__init__.py>
+31    openat(AT_FDCWD, "/usr/bin/true", O_RDONLY|O_CLOEXEC) = 3</usr/bin/true>
+31    execveat(3</usr/bin/true>, "", ["true"], 0xf9ba6d0bc1b0 /* 0 vars */, AT_EMPTY_PATH) = 0
+31    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
