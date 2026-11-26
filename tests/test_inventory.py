@@ -483,3 +483,22 @@ def test_inventory_with_non_utf8_path_is_written(tmp_path, monkeypatch):
     write_inventory(str(out), roots=[], skip=[])
     loaded = json.loads(out.read_text())
     assert loaded["packages"][0]["files"] == [odd]
+
+
+def test_build_inventory_unsearchable_dir_does_not_crash(tmp_path, rpm_ok):
+    if os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    d = tmp_path / "d"
+    d.mkdir()
+    (d / "a").write_text("x")
+    prog = d / "b"
+    make_elf(prog, strings=[ZSTD])
+    os.chmod(str(prog), 0o755)
+    os.chmod(str(d), 0o444)  # listable, not searchable: lstat of the entries fails
+    try:
+        inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    finally:
+        os.chmod(str(d), 0o755)
+    assert str(d / "a") in inv["unreadable"]
+    assert str(d / "b") in inv["unreadable"]
+    assert inv["unscanned"] == []

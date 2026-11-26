@@ -288,8 +288,15 @@ def _cargo_packages(roots, skip, unreadable, unscanned):
                 full = os.path.join(cur, n)
                 try:
                     mode = os.lstat(full).st_mode
-                    if not stat.S_ISREG(mode):
-                        continue
+                except OSError as exc:
+                    # no search permission on the directory: the app cannot
+                    # open or execute the file either
+                    if exc.errno != errno.ENOENT:  # vanished files are fine
+                        unreadable.append(full)
+                    continue
+                if not stat.S_ISREG(mode):
+                    continue
+                try:
                     crates, source = crates_in_elf(full)
                 except OSError as exc:
                     if exc.errno != errno.ENOENT:  # vanished files are fine
