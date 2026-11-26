@@ -33,13 +33,17 @@ def _entry(type_, name, version, source, files):
 def _run_rpm(run, argv):
     # type: (Callable, List[str]) -> Optional[str]
     try:
-        proc = run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # C locale: rpm translates its message prefixes ("error: ") otherwise.
+        # This is the inventory's own child, not the app.
+        proc = run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                   env=dict(os.environ, LC_ALL="C"))
     except OSError:
         return None
     if proc.returncode != 0:
         return None
-    # rpm reports some errors (e.g. a bad query format) only on stderr
-    if any(line.startswith(b"error:") for line in (proc.stderr or b"").splitlines()):
+    # rpm reports some errors (e.g. a bad query format) only on stderr, and
+    # still exits 0; "fatal error:" counts too
+    if any(b"error:" in line for line in (proc.stderr or b"").splitlines()):
         return None
     return proc.stdout.decode("utf-8", errors="surrogateescape")
 
@@ -49,7 +53,8 @@ def rpm_packages(run=subprocess.run):
     """All installed rpm packages; second value False if rpm was unusable.
 
     An rpm that exits 0 but lists no package is not a complete inventory:
-    every rpm finding would otherwise become ``nicht_im_image``.
+    every rpm finding would otherwise become ``nicht_im_image``. Neither is a
+    listing with a malformed line, nor a file listing without a single file.
     """
     listing = _run_rpm(run, _RPM_LIST)
     if listing is None:
@@ -63,8 +68,12 @@ def rpm_packages(run=subprocess.run):
         if not line:
             continue
         parts = line.split("\t", 2)
-        if len(parts) != 3 or parts[0] in _RPM_IGNORED or parts[2] == "(none)":
+        if len(parts) != 3 or not parts[0] or not parts[1]:
+            return [], False
+        if parts[0] in _RPM_IGNORED or parts[2] == "(none)":
             continue
+        if not parts[2].startswith("/"):
+            return [], False
         files.setdefault((parts[0], parts[1]), []).append(parts[2])
 
     keys = set()
@@ -72,9 +81,13 @@ def rpm_packages(run=subprocess.run):
         if not line:
             continue
         parts = line.split("\t")
-        if len(parts) != 2 or parts[0] in _RPM_IGNORED:
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            return [], False
+        if parts[0] in _RPM_IGNORED:
             continue
         keys.add((parts[0], parts[1]))
+    if keys and not files:
+        return [], False  # packages, but not one file: the file query failed
     # A package that only shows up in the file listing is still installed.
     keys.update(files)
     pkgs = [_entry("rpm", n, v, "rpmdb", files.get((n, v), [])) for n, v in sorted(keys)]

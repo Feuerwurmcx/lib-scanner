@@ -28,6 +28,8 @@ def _result(out, code=0):
 
 def fake_rpm(argv, **kwargs):
     assert kwargs["stdout"] == subprocess.PIPE and kwargs["stderr"] == subprocess.PIPE
+    # untranslated messages: the stderr check looks for "error:"
+    assert kwargs["env"]["LC_ALL"] == "C"
     out = FILES_OUT if "[" in argv[-1] else LIST_OUT
     return _result(out.encode("utf-8"))
 
@@ -131,6 +133,56 @@ def test_rpm_warning_on_stderr_keeps_inventory():
                                            stderr=b"warning: some harmless remark\n")
     pkgs, ok = rpm_packages(run=run)
     assert ok is True and pkgs
+
+
+def test_rpm_runs_with_the_c_locale_and_keeps_the_rest_of_the_environment(monkeypatch):
+    monkeypatch.setenv("LANG", "de_DE.UTF-8")
+    monkeypatch.setenv("LSREC_TEST_MARKER", "x")
+    seen = []
+
+    def run(argv, **kwargs):
+        seen.append(kwargs["env"])
+        return fake_rpm(argv, **kwargs)
+    pkgs, ok = rpm_packages(run=run)
+    assert ok is True and len(seen) == 2
+    assert all(e["LC_ALL"] == "C" and e["LSREC_TEST_MARKER"] == "x" for e in seen)
+
+
+def test_rpm_fatal_error_on_stderr_is_incomplete():
+    def run(argv, **kwargs):
+        out = FILES_OUT if argv[-1].startswith("[") else LIST_OUT
+        return subprocess.CompletedProcess([], 0, stdout=out.encode(),
+                                           stderr=b"rpm: fatal error: something broke\n")
+    assert rpm_packages(run=run) == ([], False)
+
+
+def test_rpm_file_listing_without_any_file_is_incomplete():
+    # the 4.14 failure shape: exit 0, packages listed, no file line at all
+    def run(argv, **kwargs):
+        return _result(b"" if argv[-1].startswith("[") else LIST_OUT.encode())
+    assert rpm_packages(run=run) == ([], False)
+
+
+@pytest.mark.parametrize("bad", [
+    b"glibc\t2.38-1\n",                    # field missing
+    b"glibc\t\t/lib64/libc.so.6\n",        # empty version
+    b"glibc\t2.38-1\tlib64/libc.so.6\n",   # not a path
+])
+def test_rpm_malformed_file_line_is_incomplete(bad):
+    def run(argv, **kwargs):
+        if argv[-1].startswith("["):
+            return _result(FILES_OUT.encode() + bad)
+        return _result(LIST_OUT.encode())
+    assert rpm_packages(run=run) == ([], False)
+
+
+@pytest.mark.parametrize("bad", [b"glibc\n", b"glibc\t1\textra\n", b"\t1.0-1\n"])
+def test_rpm_malformed_package_line_is_incomplete(bad):
+    def run(argv, **kwargs):
+        if argv[-1].startswith("["):
+            return _result(FILES_OUT.encode())
+        return _result(LIST_OUT.encode() + bad)
+    assert rpm_packages(run=run) == ([], False)
 
 
 def make_dist(site, name, version, files):
