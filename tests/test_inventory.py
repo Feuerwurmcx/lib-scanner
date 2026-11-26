@@ -495,6 +495,22 @@ def test_build_inventory_unreadable_file_with_exec_bit_is_unscanned(tmp_path, rp
     assert inv["unscanned"] == [str(prog)]
 
 
+def test_build_inventory_file_only_others_may_execute_is_not_unscanned(tmp_path, rpm_ok):
+    # like /sbin/unix_update (-rwx------ root) seen by a non-root user: execute
+    # bits exist, but not for this user, who can neither run nor load it
+    if os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    prog = tmp_path / "prog"
+    make_elf(prog, strings=[ZSTD])
+    os.chmod(str(prog), 0o011)  # executable for group and others, not for the owner
+    try:
+        inv = build_inventory(roots=[str(tmp_path)], skip=[])
+    finally:
+        os.chmod(str(prog), 0o755)
+    assert inv["unreadable"] == [str(prog)]
+    assert inv["unscanned"] == []
+
+
 def test_build_inventory_searchable_but_unlistable_dir_is_unscanned(tmp_path, rpm_ok):
     if os.geteuid() == 0:
         pytest.skip("root can read everything")

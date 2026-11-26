@@ -57,10 +57,23 @@ Schweregrad und EPSS.
 
 ## Stand
 
-Die End-to-End-Tests im Container (`pytest tests/e2e -m e2e`) und die Prüfung
-gegen echte `strace`-Ausgabe sind noch nicht gelaufen. Bis sie bestanden
-haben, dürfen die Urteile `nie_angefasst` und `nicht_im_image` nicht dazu
-benutzt werden, Findings herabzustufen.
+Die Container-Tests und der Ende-zu-Ende-Ablauf (`pytest tests/e2e -m e2e`)
+sind in einem eingeschränkten Container (Benutzer 1000, ohne Capabilities,
+`no-new-privileges`, schreibgeschütztes Dateisystem) mit echtem `strace` 5.14
+gelaufen und bestanden, auf linux/arm64 (aarch64). Der Parser ist damit gegen
+echte `strace`-Ausgabe geprüft. Der Ende-zu-Ende-Ablauf misst eine Anwendung
+mit dem Starter, nimmt das Inventar desselben Images auf und erzeugt daraus
+mit `lib-scanner report` den Bericht.
+
+Noch nicht gelaufen sind:
+
+- ein Lauf in einem echten Kubernetes-Cluster (Zulassung des Init-Containers,
+  `kubectl exec` aus der CI, echter DefectDojo-Export),
+- ein Lauf auf x86_64.
+
+Bis der erste Lauf im Cluster die Messung dort bestätigt hat, dürfen die
+Urteile `nie_angefasst` und `nicht_im_image` nicht dazu benutzt werden,
+Findings herabzustufen.
 
 ## Installation
 
@@ -230,8 +243,9 @@ folgenden, wenn sie auf den Lauf zutreffen.
   davon trägt. `nie_angefasst` gilt bei cargo nur für die gefundenen Programme.
   Konnte das Inventar Dateien oder Verzeichnisse nicht durchsuchen, in denen
   ein Programm stecken kann (im Inventar unter `unscanned`), lautet das Urteil
-  bei cargo `nicht_zuordenbar` statt `nie_angefasst`. Eine nicht lesbare Datei
-  ohne Ausführungsrecht (etwa `/etc/shadow`) zählt nicht dazu, denn die
+  bei cargo `nicht_zuordenbar` statt `nie_angefasst`. Eine nicht lesbare Datei,
+  die dieser Benutzer auch nicht ausführen darf (etwa `/etc/shadow` oder ein
+  Programm mit den Rechten `rwx------` für root), zählt nicht dazu, denn die
   Anwendung kann sie als derselbe Benutzer weder starten noch laden.
 - Pfade, die das Inventar nicht lesen konnte, stehen im Bericht. Pakete darin
   fehlen im Inventar.

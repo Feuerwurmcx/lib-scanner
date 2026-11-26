@@ -278,7 +278,7 @@ def _cargo_packages(roots, skip, unreadable, unscanned):
     """Crates in the ELF files below ``roots``.
 
     ``unscanned`` gets every path that could hide a program the scan did not
-    see: files that could not be opened but have an execute bit, files that
+    see: files that could not be opened but this user may execute, files that
     could not be mapped, and directories that could not be listed but can be
     entered (files inside can still be executed by path). A file this user can
     neither read nor execute cannot be run or loaded by the app (same user), so
@@ -319,7 +319,9 @@ def _cargo_packages(roots, skip, unreadable, unscanned):
                 except OSError as exc:
                     if exc.errno != errno.ENOENT:  # vanished files are fine
                         unreadable.append(full)
-                        if mode & 0o111 or _can_open(full):
+                        # an execute bit for another user (-rwx------ root)
+                        # does not let this user run the file
+                        if os.access(full, os.X_OK) or _can_open(full):
                             unscanned.append(full)
                     continue
                 real = os.path.realpath(full)
