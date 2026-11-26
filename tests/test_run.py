@@ -19,7 +19,7 @@ WORKLOAD = str(HELPERS / "workload.py")
 STARTER = str(HELPERS / "run_starter.py")
 TIMEOUT = 20
 
-STRACE_OPTS = ["-f", "-z", "--seccomp-bpf", "-y", "-qq", "-s", "4096", "-e", "signal=none",
+STRACE_OPTS = ["-f", "--seccomp-bpf", "-y", "-qq", "-s", "4096", "-e", "signal=none",
                "-e", "trace=execve,?execveat,openat,?open,?openat2"]
 
 

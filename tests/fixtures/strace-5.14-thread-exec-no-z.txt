@@ -1,7 +1,0 @@
-14    execve("/usr/local/bin/python3", ["python3", "-c", "import threading,os,time; t=threading.Thread(target=lambda: os.execv('/usr/bin/true',['true'])); t.start(); time.sleep(5)"], 0xffffea6dba40 /* 12 vars */) = 0
-14    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
-14    openat(AT_FDCWD, "/usr/lib64/python3.11/_weakrefset.py", O_RDONLY|O_CLOEXEC) = 3</usr/lib64/python3.11/_weakrefset.py>
-15    execve("/usr/bin/true", ["true"], 0xb3fbd0ca1620 /* 13 vars */ <pid changed to 14 ...>
-14    +++ superseded by execve in pid 15 +++
-14    <... execve resumed>)             = -1 (errno 18446744073709551560)
-14    openat(AT_FDCWD, "/lib64/libc.so.6", O_RDONLY|O_CLOEXEC) = 3</lib64/libc.so.6>

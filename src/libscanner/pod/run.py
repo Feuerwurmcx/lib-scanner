@@ -15,7 +15,7 @@ from .recorder import Recorder
 from .straceparse import Event, LineParser
 
 STRACE_OPTS = [
-    "-f", "-z", "--seccomp-bpf", "-y", "-qq", "-s", "4096", "-e", "signal=none",
+    "-f", "--seccomp-bpf", "-y", "-qq", "-s", "4096", "-e", "signal=none",
     "-e", "trace=execve,?execveat,openat,?open,?openat2",
 ]
 # How long strace may keep running after the trace stream ended before the

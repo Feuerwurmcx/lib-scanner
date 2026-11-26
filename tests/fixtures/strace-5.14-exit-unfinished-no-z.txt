@@ -1,3 +1,0 @@
-45    execve("/usr/local/bin/python3", ["python3", "-c", "\nimport threading,os,time\nthreading.Thread(target=lambda: open('/tmp/w/fifo'),daemon=True).start()\ntime.sleep(0.5); os._exit(3)"], 0xffffdf627f90 /* 12 vars */) = 0
-45    openat(AT_FDCWD, "/usr/lib64/python3.11/_weakrefset.py", O_RDONLY|O_CLOEXEC) = 3</usr/lib64/python3.11/_weakrefset.py>
-46    openat(AT_FDCWD, "/tmp/w/fifo", O_RDONLY|O_CLOEXEC) = ?

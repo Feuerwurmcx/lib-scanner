@@ -1,5 +1,9 @@
-21    execve("/usr/local/bin/python3", ["python3", "-c", "import threading,os,time; t=threading.Thread(target=lambda: os.execv('/usr/bin/true',['true'])); t.start(); time.sleep(5)"], 0xffffdbd95b58 /* 12 vars */) = 0
-21    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
-21    openat(AT_FDCWD, "/usr/lib64/python3.11/_weakrefset.py", O_RDONLY|O_CLOEXEC) = 3</usr/lib64/python3.11/_weakrefset.py>
-21    +++ superseded by execve in pid 22 +++
-21    openat(AT_FDCWD, "/lib64/libc.so.6", O_RDONLY|O_CLOEXEC) = 3</lib64/libc.so.6>
+42    execve("/usr/local/bin/python3", ["python3", "-c", "import threading,os,time\ndef busy():\n    while True: open('/etc/hostname').close()\nfor _ in range(2): threading.Thread(target=busy,daemon=True).start()\nt=threading.Thread(target=lambda: os.execv('/usr/bin/true',['true'])); t.start(); time.sleep(5)"], 0xfffff444b490 /* 12 vars */) = 0
+43    openat(AT_FDCWD, "/etc/hostname", O_RDONLY|O_CLOEXEC <unfinished ...>
+44    openat(AT_FDCWD, "/etc/hostname", O_RDONLY|O_CLOEXEC <unfinished ...>
+43    <... openat resumed>)             = 3</etc/hostname>
+44    <... openat resumed>)             = 4</etc/hostname>
+45    execve("/usr/bin/true", ["true"], 0xb1a0b378f820 /* 13 vars */ <pid changed to 42 ...>
+42    +++ superseded by execve in pid 45 +++
+42    <... execve resumed>)             = -1 (errno 18446744073709551560)
+42    openat(AT_FDCWD, "/lib64/libc.so.6", O_RDONLY|O_CLOEXEC) = 3</lib64/libc.so.6>

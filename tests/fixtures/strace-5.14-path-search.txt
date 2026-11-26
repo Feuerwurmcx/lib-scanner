@@ -1,0 +1,8 @@
+20    execve("/usr/bin/env", ["env", "PATH=/nonexistent:/usr/local/sbin:/usr/bin", "true"], 0xffffe28ce780 /* 12 vars */) = 0
+20    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
+20    openat(AT_FDCWD, "/lib64/libc.so.6", O_RDONLY|O_CLOEXEC) = 3</lib64/libc.so.6>
+20    execve("/nonexistent/true", ["true"], 0xffffc12739d8 /* 12 vars */) = -1 ENOENT (No such file or directory)
+20    execve("/usr/local/sbin/true", ["true"], 0xffffc12739d8 /* 12 vars */) = -1 ENOENT (No such file or directory)
+20    execve("/usr/bin/true", ["true"], 0xffffc12739d8 /* 12 vars */) = 0
+20    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
+20    openat(AT_FDCWD, "/lib64/libc.so.6", O_RDONLY|O_CLOEXEC) = 3</lib64/libc.so.6>

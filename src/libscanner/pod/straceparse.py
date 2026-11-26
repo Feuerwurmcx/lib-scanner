@@ -11,8 +11,8 @@ _PID_RE = re.compile(r"^(\d+)\s+(.*)$")
 _CALL_RE = re.compile(r"^(\w+)\(")
 _RESUMED_RE = re.compile(r"^<\.\.\. (\w+) resumed>(.*)$")
 _UNFINISHED = "<unfinished ...>"
-# an exec from a non-main thread: the call line ends with this marker (without
-# -z), the leader then reports "superseded" under the new (leader's) pid
+# an exec from a non-main thread: the call line ends with this marker, the
+# leader then reports "superseded" under the new (leader's) pid
 _PID_CHANGED_RE = re.compile(r"\s*<pid changed to (\d+) \.\.\.>$")
 _SUPERSEDED_RE = re.compile(r"^\+\+\+ superseded by execve in pid (\d+) \+\+\+$")
 
@@ -222,7 +222,7 @@ class LineParser:
                 text = self._pending.pop(thread)
         if text is None:
             # A program was started, but the trace does not say which one
-            # (with -z strace prints no line for an exec from a thread).
+            # (strace with -z prints no line for an exec from a thread).
             self.unparsed += 1
             return None
         self._swallow.add(pid)

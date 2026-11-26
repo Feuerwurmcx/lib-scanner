@@ -1,0 +1,6 @@
+20    execve("/usr/local/bin/python3", ["python3", "-c", "\nimport threading,os,time,signal\nthreading.Thread(target=lambda: open('/tmp/w/fifo'),daemon=True).start()\ntime.sleep(0.3)\nfor _ in range(3): open('/etc/hostname').close()\nos.kill(os.getpid(), signal.SIGKILL)"], 0xffffde6b9470 /* 12 vars */) = 0
+21    openat(AT_FDCWD, "/tmp/w/fifo", O_RDONLY|O_CLOEXEC <unfinished ...>
+20    openat(AT_FDCWD, "/etc/hostname", O_RDONLY|O_CLOEXEC) = 4</etc/hostname>
+20    openat(AT_FDCWD, "/etc/hostname", O_RDONLY|O_CLOEXEC) = 4</etc/hostname>
+20    openat(AT_FDCWD, "/etc/hostname", O_RDONLY|O_CLOEXEC) = 4</etc/hostname>
+21    <... openat resumed>)             = ?

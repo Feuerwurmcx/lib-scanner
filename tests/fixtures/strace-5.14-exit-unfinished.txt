@@ -1,5 +1,6 @@
-60    execve("/usr/local/bin/python3", ["python3", "-c", "\nimport threading,os,time\nthreading.Thread(target=lambda: open('/tmp/w/fifo'),daemon=True).start()\ntime.sleep(0.5); os._exit(3)"], 0xffffdd744b18 /* 12 vars */) = 0
-60    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
-60    openat(AT_FDCWD, "/usr/lib64/python3.11/types.py", O_RDONLY|O_CLOEXEC) = 3</usr/lib64/python3.11/types.py>
-60    openat(AT_FDCWD, "/usr/lib64/python3.11/__pycache__/_weakrefset.cpython-311.pyc", O_RDONLY|O_CLOEXEC) = 3</usr/lib64/python3.11/__pycache__/_weakrefset.cpython-311.pyc>
-60    openat(AT_FDCWD, "/usr/lib64/python3.11/_weakrefset.py", O_RDONLY|O_CLOEXEC) = 3</usr/lib64/python3.11/_weakrefset.py>
+13    execve("/usr/local/bin/python3", ["python3", "-c", "\nimport threading,os,time\nthreading.Thread(target=lambda: open('/tmp/w/fifo'),daemon=True).start()\ntime.sleep(0.3)\nfor _ in range(3): open('/etc/hostname').close()\nos._exit(3)"], 0xffffd5486720 /* 12 vars */) = 0
+14    openat(AT_FDCWD, "/tmp/w/fifo", O_RDONLY|O_CLOEXEC <unfinished ...>
+13    openat(AT_FDCWD, "/etc/hostname", O_RDONLY|O_CLOEXEC) = 4</etc/hostname>
+13    openat(AT_FDCWD, "/etc/hostname", O_RDONLY|O_CLOEXEC) = 4</etc/hostname>
+13    openat(AT_FDCWD, "/etc/hostname", O_RDONLY|O_CLOEXEC) = 4</etc/hostname>
+14    <... openat resumed>)             = ?

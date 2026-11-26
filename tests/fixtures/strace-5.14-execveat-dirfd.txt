@@ -1,6 +1,6 @@
-37    execve("/usr/local/bin/python3", ["python3", "-c", "\nimport ctypes,os\nlibc=ctypes.CDLL(None,use_errno=True)\nd=os.open('/usr/bin',os.O_RDONLY|os.O_DIRECTORY)\nargv=(ctypes.c_char_p*2)(b'true',None); envp=(ctypes.c_char_p*1)(None)\nnr={'aarch64':281,'x86_64':322}[os.uname().machine]\nlibc.syscall(nr,d,b'true',argv,envp,0)"], 0xffffce50fd58 /* 12 vars */) = 0
-37    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
-37    openat(AT_FDCWD, "/usr/lib64/python3.11/ctypes/_endian.py", O_RDONLY|O_CLOEXEC) = 3</usr/lib64/python3.11/ctypes/_endian.py>
-37    openat(AT_FDCWD, "/usr/bin", O_RDONLY|O_CLOEXEC|O_DIRECTORY) = 3</usr/bin>
-37    execveat(3</usr/bin>, "true", ["true"], 0xf7d0e2b44910 /* 0 vars */, 0) = 0
-37    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
+30    execve("/usr/local/bin/python3", ["python3", "-c", "\nimport ctypes,os\nlibc=ctypes.CDLL(None,use_errno=True)\nd=os.open('/usr/bin',os.O_RDONLY|os.O_DIRECTORY)\nargv=(ctypes.c_char_p*2)(b'true',None); envp=(ctypes.c_char_p*1)(None)\nnr={'aarch64':281,'x86_64':322}[os.uname().machine]\nlibc.syscall(nr,d,b'true',argv,envp,0)"], 0xfffffc0421d0 /* 12 vars */) = 0
+30    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
+30    openat(AT_FDCWD, "/usr/lib64/python3.11/ctypes/_endian.py", O_RDONLY|O_CLOEXEC) = 3</usr/lib64/python3.11/ctypes/_endian.py>
+30    openat(AT_FDCWD, "/usr/bin", O_RDONLY|O_CLOEXEC|O_DIRECTORY) = 3</usr/bin>
+30    execveat(3</usr/bin>, "true", ["true"], 0xe33d97d94910 /* 0 vars */, 0) = 0
+30    openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3</etc/ld.so.cache>
