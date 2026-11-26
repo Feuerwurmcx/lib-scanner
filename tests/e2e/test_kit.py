@@ -81,7 +81,7 @@ def test_no_locale_variable_is_added(app_image, tmp_path):
 
 def test_kit_copies_into_root_owned_volume_as_nobody(kit_image, tmp_path):
     # the init container: default CMD as uid 65534 into a root-owned 0777 emptyDir
-    volume = "lsrec-e2e-%d" % os.getpid()
+    volume = "lib-scanner-e2e-%d" % os.getpid()
     restricted = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]
     docker("volume", "create", volume)
     try:
