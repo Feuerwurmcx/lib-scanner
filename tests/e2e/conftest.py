@@ -31,16 +31,19 @@ def app_image(kit_image):
 
 @pytest.fixture
 def run_in_kit():
-    """run_in_kit(image, args, run_dir, detach=False): ``python3 /lsrec/lsrec.py ARGS``
-    in a restricted container. Returns the exit code, or the container id when detached."""
+    """run_in_kit(image, args, run_dir, detach=False, workdir=None):
+    ``python3 /lsrec/lsrec.py ARGS`` in a restricted container. Returns the exit
+    code, or the container id when detached."""
     containers = []
 
-    def run(image, args, run_dir, detach=False):
+    def run(image, args, run_dir, detach=False, workdir=None):
         argv = restricted_run_argv(image, run_dir)
         if detach:
             argv[2:2] = ["-d"]
         else:
             argv[2:2] = ["--rm"]
+        if workdir is not None:
+            argv[2:2] = ["--workdir", workdir]
         argv += ["python3", "/lsrec/lsrec.py"] + [str(a) for a in args]
         if detach:
             cid = subprocess.run(argv, stdout=subprocess.PIPE, universal_newlines=True,

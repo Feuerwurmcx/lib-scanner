@@ -6,3 +6,4 @@ FROM ${KIT_IMAGE} AS kit
 FROM registry.suse.com/bci/python:3.11
 COPY --from=kit /kit/ /lsrec/
 COPY workloads/ /app/
+RUN chmod -R a+rX /app && chmod a+x /app/entry.sh /app/sub/tool.sh /app/hello.sh

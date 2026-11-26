@@ -146,3 +146,70 @@ def test_kit_is_self_contained(app_image):
         assert path != "not", line
         if not name.startswith(GLIBC):
             assert path.startswith("/lsrec/lib/"), line
+
+
+# -- what only a real run can show --------------------------------------------
+
+def _observed(run_dir):
+    return json.loads((run_dir / "beobachtet.json").read_text())
+
+
+def test_snapshot_contains_what_the_app_did_before(app_image, run_in_kit, tmp_path):
+    # collect relies on it: once "snapshot" returns, everything the app did
+    # before is in beobachtet.json
+    cid = run_in_kit(app_image, ["run", "--", "python3", "/app/fresh.py"], tmp_path, detach=True)
+    wait_for(tmp_path / "bereit.txt")
+    (tmp_path / "los.txt").write_text("los\n")
+    wait_for(tmp_path / "geoeffnet.txt")
+    docker("exec", cid, "python3", "/lsrec/lsrec.py", "snapshot")
+    paths = {e["path"] for e in _observed(tmp_path)["events"]}
+    assert "/app/frisch-ziel.txt" in paths
+    docker("stop", "-t", "20", cid)
+    assert docker_exit_code(cid) == 0
+
+
+def test_orphan_is_reaped_and_exit_code_passed_through(app_image, run_in_kit, tmp_path):
+    rc = run_in_kit(app_image, ["run", "--", "python3", "/app/orphan.py"], tmp_path)
+    assert rc == 5
+    assert (tmp_path / "zombies.txt").read_text() == ""
+    data = _observed(tmp_path)
+    assert data["complete"] is True and data["health"]["pipe_broken"] is False
+
+
+def test_app_killed_by_signal_then_restart(app_image, run_in_kit, tmp_path):
+    rc = run_in_kit(app_image, ["run", "--", "python3", "/app/killself.py"], tmp_path)
+    data = _observed(tmp_path)
+    assert rc == 137
+    assert data["complete"] is True and data["restarts"] == 0
+    assert data["health"]["pipe_broken"] is False and data["health"]["strace_exit"] == 137
+    assert run_in_kit(app_image, ["run", "--", "true"], tmp_path) == 0
+    data = _observed(tmp_path)
+    assert data["restarts"] == 1 and data["health"]["lost_tail"] is False
+    assert data["complete"] is True
+
+
+def test_hard_killed_container_marks_lost_tail(app_image, run_in_kit, tmp_path):
+    cid = run_in_kit(app_image, ["run", "--", "python3", "/app/term.py"], tmp_path, detach=True)
+    wait_for(tmp_path / "bereit.txt")
+    docker("kill", cid)
+    docker_exit_code(cid)
+    assert run_in_kit(app_image, ["run", "--", "true"], tmp_path) == 0
+    data = _observed(tmp_path)
+    assert data["restarts"] == 1 and data["health"]["lost_tail"] is True
+
+
+def test_relative_entrypoint_that_changes_directory(app_image, run_in_kit, tmp_path):
+    # ./entry.sh in /app: cd /app/sub, then exec ./tool.sh, which reads ./daten.txt
+    rc = run_in_kit(app_image, ["run", "--", "./entry.sh"], tmp_path, workdir="/app")
+    data = _observed(tmp_path)
+    assert rc == 0 and data["health"]["unresolved"] == 0 and data["health"]["unparsed"] == 0
+    execs = {e["path"] for e in data["events"] if e["kind"] == "exec"}
+    assert {"/app/entry.sh", "/app/sub/tool.sh"} <= execs
+    assert "/app/sub/daten.txt" in {e["path"] for e in data["events"] if e["kind"] == "open"}
+
+
+def test_shebang_interpreter_is_recorded_as_exec(app_image, run_in_kit, tmp_path):
+    rc = run_in_kit(app_image, ["run", "--", "/app/hello.sh"], tmp_path)
+    shell = docker("run", "--rm", app_image, "readlink", "-f", "/bin/sh")
+    execs = {e["path"] for e in _observed(tmp_path)["events"] if e["kind"] == "exec"}
+    assert rc == 0 and {"/app/hello.sh", shell} <= execs
