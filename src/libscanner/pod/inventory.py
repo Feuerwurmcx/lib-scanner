@@ -13,7 +13,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from libscanner.pod.elfcrates import crates_in_elf
 
 _RPM_LIST = ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"]
-_RPM_FILES = ["rpm", "-qa", "--qf", "[%{NAME}\t%{VERSION}-%{RELEASE}\t%{FILENAMES}\n]"]
+# '=' repeats a single-value tag for every file; without it rpm 4.14 reports
+# "array iterator used with different sized arrays" on stderr and exits 0
+_RPM_FILES = ["rpm", "-qa", "--qf", "[%{=NAME}\t%{=VERSION}-%{=RELEASE}\t%{FILENAMES}\n]"]
 _RPM_IGNORED = {"gpg-pubkey"}
 
 
@@ -35,6 +37,9 @@ def _run_rpm(run, argv):
     except OSError:
         return None
     if proc.returncode != 0:
+        return None
+    # rpm reports some errors (e.g. a bad query format) only on stderr
+    if any(line.startswith(b"error:") for line in (proc.stderr or b"").splitlines()):
         return None
     return proc.stdout.decode("utf-8", errors="surrogateescape")
 

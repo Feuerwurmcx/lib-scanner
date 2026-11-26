@@ -95,6 +95,44 @@ def test_rpm_non_utf8_file_name_keeps_inventory():
     assert len(pkgs) == 1 and len(pkgs[0]["files"]) == 1
 
 
+def rpm_4_14(argv, **kwargs):
+    """Like rpm 4.14.3: a scalar tag inside [...] without '=' is an error on
+    stderr, yet rpm exits 0 (and prints a few lines of garbage)."""
+    qf = argv[-1]
+    if not qf.startswith("["):
+        return _result(LIST_OUT.encode())
+    if "%{NAME}" in qf:
+        return subprocess.CompletedProcess(
+            [], 0, stdout=b"glibc\t2.38-150600.14.61.1\t/lib64/libm.so.6\n",
+            stderr=b"error: incorrect format: array iterator used with different sized arrays\n")
+    return _result(FILES_OUT.encode())
+
+
+def test_rpm_file_query_repeats_the_package_tags_per_file():
+    pkgs, ok = rpm_packages(run=rpm_4_14)
+    assert ok is True
+    glibc = next(p for p in pkgs if p["name"] == "glibc")
+    assert glibc["files"] == ["/lib64/libc.so.6", "/lib64/libm.so.6"]
+
+
+def test_rpm_error_on_stderr_with_exit_0_is_incomplete():
+    def run(argv, **kwargs):
+        if argv[-1].startswith("["):
+            return subprocess.CompletedProcess([], 0, stdout=FILES_OUT.encode(),
+                                               stderr=b"error: incorrect format: x\n")
+        return _result(LIST_OUT.encode())
+    assert rpm_packages(run=run) == ([], False)
+
+
+def test_rpm_warning_on_stderr_keeps_inventory():
+    def run(argv, **kwargs):
+        out = FILES_OUT if argv[-1].startswith("[") else LIST_OUT
+        return subprocess.CompletedProcess([], 0, stdout=out.encode(),
+                                           stderr=b"warning: some harmless remark\n")
+    pkgs, ok = rpm_packages(run=run)
+    assert ok is True and pkgs
+
+
 def make_dist(site, name, version, files):
     site.mkdir(parents=True, exist_ok=True)
     info = site / "{}-{}.dist-info".format(name, version)
