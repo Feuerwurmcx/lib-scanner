@@ -46,21 +46,23 @@ def test_sigterm_reaches_app_and_run_completes(app_image, run_in_kit, tmp_path):
 def _dump(run_dir):
     env = dict(e.split(b"=", 1) for e in (run_dir / "env.bin").read_bytes().split(b"\0") if b"=" in e)
     env.pop(b"HOSTNAME", None)  # docker sets it to the (different) container id
-    result = {"env": env, "cwd": (run_dir / "cwd.txt").read_text(), "fds": (run_dir / "fds.txt").read_text()}
-    for name in ("env.bin", "cwd.txt", "fds.txt"):
-        (run_dir / name).unlink()
-    return result
+    return {"env": env, "cwd": (run_dir / "cwd.txt").read_text(), "fds": (run_dir / "fds.txt").read_text()}
 
 
 def test_app_environment_is_untouched(app_image, run_in_kit, tmp_path):
     # Befehl schreibt Umgebung, Arbeitsverzeichnis und fd-Liste nach /lsrec/run/,
-    # einmal mit "run --", einmal direkt ohne lsrec gestartet → identisch
-    assert run_in_kit(app_image, ["run", "--", "sh", "-c", DUMP_ENV], tmp_path) == 0
-    traced = _dump(tmp_path)
-    argv = restricted_run_argv(app_image, tmp_path)
+    # einmal mit "run --", einmal direkt ohne lsrec gestartet → identisch.
+    # Two run directories: a file the host deletes from a colima bind mount
+    # cannot be created again under the same name for a moment (ENOENT).
+    traced_dir, direct_dir = tmp_path / "traced", tmp_path / "direct"
+    traced_dir.mkdir()
+    direct_dir.mkdir()
+    assert run_in_kit(app_image, ["run", "--", "sh", "-c", DUMP_ENV], traced_dir) == 0
+    traced = _dump(traced_dir)
+    argv = restricted_run_argv(app_image, direct_dir)
     argv[2:2] = ["--rm"]
     subprocess.run(argv + ["sh", "-c", DUMP_ENV], timeout=TIMEOUT, check=True)
-    direct = _dump(tmp_path)
+    direct = _dump(direct_dir)
     assert traced == direct
 
 
