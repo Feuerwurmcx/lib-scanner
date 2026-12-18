@@ -19,6 +19,9 @@ class Finding:
     version: Optional[str]
 
 
+KNOWN_TYPES = ("rpm", "pypi", "cargo")
+
+
 def _split_title(title: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     last = title.split(" | ")[-1].strip()
     slash = last.find("/")
@@ -37,12 +40,35 @@ def _split_title(title: str) -> Tuple[Optional[str], Optional[str], Optional[str
     return (kind, name, version)
 
 
+def _split_field_name(kind: Optional[str], name: str) -> Tuple[Optional[str], str]:
+    """Type and bare name from a ``component_name`` that carries a path.
+
+    Some importers repeat the path of the title in the field
+    (``rpm/sles/libcurl4``, ``pypi/sqlparse``). Taken literally, such a name
+    is in no inventory and every finding would look like "not in the image".
+    Only the three known types are touched; in other ecosystems a slash can
+    belong to the name (``@scope/pkg``).
+    """
+    prefix, slash, rest = name.partition("/")
+    if kind is None and slash and prefix.strip().lower() in KNOWN_TYPES:
+        kind = prefix.strip().lower()
+    if kind not in KNOWN_TYPES or not slash:
+        return (kind, name)
+    if prefix.strip().lower() == kind:
+        name = rest
+    if kind == "rpm":
+        name = name.split("/")[-1]
+    return (kind, name.strip() or name)
+
+
 def parse_component(
     title: str, component_name: Optional[str], component_version: Optional[str]
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     kind, name, version = _split_title(title)
     field_name = component_name or None
     field_version = component_version or None
+    if field_name:
+        kind, field_name = _split_field_name(kind, field_name)
     if kind is None:
         if field_name or field_version:
             return (None, field_name, field_version)

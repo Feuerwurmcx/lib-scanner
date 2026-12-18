@@ -6,11 +6,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
-from libscanner.findings import Finding
+from libscanner.findings import KNOWN_TYPES, Finding
 
 VERDICTS = ("geladen", "nur_gelesen", "nicht_zuordenbar", "nie_angefasst", "nicht_im_image")
 SEVERITIES = ("Critical", "High", "Medium", "Low", "Info")
-KNOWN_TYPES = ("rpm", "pypi", "cargo")
 MAX_EVIDENCE = 3
 
 _SO_RE = re.compile(r"\.so(\.\d+)*$")
@@ -22,6 +21,8 @@ _RPM_EPOCH_RE = re.compile(r"^\d+:")
 _RPM_ARCH_RE = re.compile(r"\.(x86_64|aarch64|noarch)$")
 _PYPI_EPOCH_RE = re.compile(r"^\d+!")
 _PYPI_RELEASE_RE = re.compile(r"[0-9.]*")
+# no package name of the known types contains a slash or white space
+_BAD_NAME_RE = re.compile(r"[/\s]")
 
 
 @dataclass
@@ -157,6 +158,10 @@ def judge(findings: List[Finding], inventory: dict, events: List[dict]) -> List[
             continue
         if f.name is None or f.version is None:
             out.append(Judged(f, "nicht_zuordenbar", note="Paketname oder Version fehlt"))
+            continue
+        if not f.name or _BAD_NAME_RE.search(f.name):
+            # such a name cannot be in any inventory: a miss says nothing
+            out.append(Judged(f, "nicht_zuordenbar", note="Paketname nicht lesbar: %r" % f.name))
             continue
         name = normalize_name(f.type, f.name)
         pkg = packages.get((f.type, name, normalize_version(f.type, f.version)))

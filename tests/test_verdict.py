@@ -138,6 +138,16 @@ def test_package_without_files_is_nicht_zuordenbar():
     assert j.verdict == "nicht_zuordenbar" and j.note == "Paket ohne Dateiliste"
 
 
+@pytest.mark.parametrize("type,name", [
+    ("rpm", "rpm/sles/glibc"), ("rpm", "sles/glibc"), ("pypi", "pypi/sqlparse"), ("cargo", "a/b"),
+    ("rpm", "glibc 2.38"), ("pypi", ""),
+])
+def test_unreadable_name_is_never_nicht_im_image(type, name):
+    j = v(F(type, name, "1.0"), [])
+    assert j.verdict == "nicht_zuordenbar"
+    assert j.note == "Paketname nicht lesbar: %r" % name
+
+
 def test_unknown_type_is_nicht_zuordenbar():
     assert v(F(None, None, None), []).verdict == "nicht_zuordenbar"
     j = v(F("maven", "x", "1"), [])

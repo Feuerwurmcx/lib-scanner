@@ -38,6 +38,32 @@ def test_unmatched_title_with_component_fields():
     assert parse_component("Irgendwas", "foo", "1.0") == (None, "foo", "1.0")
 
 
+@pytest.mark.parametrize("title,name,version,expected", [
+    # the field repeats the path from the title
+    ("X | T | rpm/sles/libcurl4:8.22.0-1", "rpm/sles/libcurl4", "8.22.0-1", ("rpm", "libcurl4", "8.22.0-1")),
+    ("X | T | rpm/sles/libcurl4:8.22.0-1", "sles/libcurl4", "8.22.0-1", ("rpm", "libcurl4", "8.22.0-1")),
+    ("X | T | pypi/django-crud-views:0.30.0", "pypi/django-crud-views", "0.30.0", ("pypi", "django-crud-views", "0.30.0")),
+    ("X | T | cargo/zstd-safe:8.0.0", "CARGO/zstd-safe", "8.0.0", ("cargo", "zstd-safe", "8.0.0")),
+    # no usable title: the field alone names the type
+    ("Irgendwas", "rpm/sles/libcurl4", "8.22.0-1", ("rpm", "libcurl4", "8.22.0-1")),
+    ("Irgendwas", "pypi/sqlparse", "0.6.0", ("pypi", "sqlparse", "0.6.0")),
+    # a slash that is part of the name stays
+    ("X | npm/@scope/pkg:1.0.0", "@scope/pkg", "1.0.0", ("npm", "@scope/pkg", "1.0.0")),
+    ("Irgendwas", "@scope/pkg", "1.0", (None, "@scope/pkg", "1.0")),
+])
+def test_component_name_with_a_path_prefix(title, name, version, expected):
+    assert parse_component(title, name, version) == expected
+
+
+def test_export_with_path_in_component_name(tmp_path):
+    path = tmp_path / "export.json"
+    path.write_text(json.dumps([{
+        "id": 1, "title": "CVE-1 | T | rpm/sles/glibc:2.38-1", "severity": "High",
+        "component_name": "rpm/sles/glibc", "component_version": "2.38-1"}]))
+    f = load_findings_file(str(path))[0]
+    assert (f.type, f.name, f.version) == ("rpm", "glibc", "2.38-1")
+
+
 def test_load_export_file():
     fs = load_findings_file(str(FIXTURES / "findings-export.json"))
     f = fs[0]
