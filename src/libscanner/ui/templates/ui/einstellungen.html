@@ -1,0 +1,98 @@
+{% extends "ui/base.html" %}
+{% block title %}Einstellungen{% endblock %}
+{% block content %}
+<h1>Einstellungen</h1>
+<p class="lead">Wo die Findings herkommen und wo ihre Versionen laufen. Alles bleibt auf diesem Rechner.</p>
+{% url 'einstellungen' as page %}
+{% include "ui/_job.html" %}
+{% if error %}<div class="card pad error" role="alert">{{ error }}</div>{% endif %}
+
+<div class="forms">
+  <form class="card" method="post" action="{% url 'adresse' %}">{% csrf_token %}
+    <h2>DefectDojo</h2>
+    <p>{% if token_set %}<span class="st ok">DEFECTDOJO_TOKEN ist gesetzt</span>{% else %}<span class="st bad">DEFECTDOJO_TOKEN ist nicht gesetzt</span>{% endif %}</p>
+    <label>Adresse <input type="text" name="dojo_url" value="{{ address_form.dojo_url.value|default_if_none:'' }}" placeholder="https://dojo.example"></label>
+    {% if address_form.dojo_url.errors %}<p class="error">{{ address_form.dojo_url.errors|join:" " }}</p>{% endif %}
+    {% if unencrypted %}<p class="warn">Achtung: Bei dieser Adresse geht dein Token unverschlüsselt über das Netz. Nimm https://, wenn es geht.</p>{% endif %}
+    <button class="btn">Adresse speichern</button>
+  </form>
+  <form class="card" method="post" action="{% url 'produkt' %}">{% csrf_token %}
+    <h2>Produkt</h2>
+    <p>Umgebungen und Tags gelten je Produkt.</p>
+    {% if product %}<p>Gewählt: <strong>{{ product.name }}</strong></p>{% endif %}
+    {% if product_error %}<p class="error">{{ product_error }}</p>{% endif %}
+    {% if product_missing %}<p class="warn">Das gewählte Produkt ist für diesen Token nicht in der Liste.</p>{% endif %}
+    {% if products is not None %}
+    <input type="hidden" name="adresse" value="{{ config.dojo_url }}">
+    <label>Produkt <select name="dojo_id">
+      <option value="">bitte wählen</option>{% for id, name in products %}
+      <option value="{{ id }}"{% if id == product.dojo_id %} selected{% endif %}>{{ name }}</option>{% endfor %}
+    </select></label>
+    <button class="btn">Produkt wählen</button>
+    {% elif not config.dojo_url %}<p>Speichere zuerst die Adresse.</p>{% endif %}
+  </form>
+</div>
+
+{% if product %}
+<h2 class="section">Umgebungen</h2>
+<p class="lead">Trag alle Namespaces ein, deren Images in dieses DefectDojo-Produkt gescannt werden. Einen fehlenden kann das Werkzeug nicht erkennen.</p>
+{% if context_error %}<p class="warn">Die Kontexte von kubectl ließen sich nicht lesen, tipp den Namen ein. {{ context_error }}</p>{% endif %}
+{% for environment, form, targets in environments %}
+<section class="card pad">
+  <h2>{{ environment.tag }}</h2>
+  <form method="post" action="{% url 'umgebung' environment.pk %}">{% csrf_token %}
+    <input type="hidden" name="product" value="{{ product.pk }}">
+    {% include "ui/_umgebung.html" %}
+    <button class="btn">Speichern</button>
+  </form>
+  <form method="post" action="{% url 'umgebung_loeschen' environment.pk %}">{% csrf_token %}
+    <button class="link">Umgebung {{ environment.tag }} löschen</button>
+  </form>
+</section>
+{% endfor %}
+<section class="card pad" id="neu">
+  <h2>Neue Umgebung</h2>
+  {% with form=new.0 targets=new.1 %}
+  <form method="post" action="{% url 'umgebung_neu' %}">{% csrf_token %}
+    <input type="hidden" name="product" value="{{ product.pk }}">
+    <label class="field">Tag
+      <input type="text" name="{{ form.tag.html_name }}" value="{{ form.tag.value|default_if_none:'' }}" list="tags"></label>
+    <datalist id="tags">{% for tag in unsorted_tags %}<option value="{{ tag }}">{% endfor %}</datalist>
+    {% if form.tag.errors %}<p class="error">{{ form.tag.errors|join:" " }}</p>{% endif %}
+    {% include "ui/_umgebung.html" %}
+    <button class="btn">Umgebung anlegen</button>
+  </form>
+  {% endwith %}
+</section>
+
+<h2 class="section">Tags</h2>
+<p class="lead">Jedes Tag an einem Finding ist entweder eine Umgebung oder ausdrücklich keine, zum Beispiel ein Modulname.</p>
+{% if last_tag_job.status == "fehler" or last_tag_job.status == "abgebrochen" %}<p class="error">Die Tags ließen sich nicht laden: {{ last_tag_job.message }}</p>{% endif %}
+<section class="card pad">
+  <h2>noch nicht eingeordnet</h2>
+  {% for tag in unsorted_tags %}
+  <div class="tag"><span class="st unk">{{ tag }}</span>
+    <a class="btn" href="?tag={{ tag|urlencode:'' }}#neu">Umgebung</a>
+    <form method="post" action="{% url 'tag_neu' %}">{% csrf_token %}
+      <input type="hidden" name="product" value="{{ product.pk }}">
+      <input type="hidden" name="tag" value="{{ tag }}">
+      <button class="btn">Keine Umgebung</button>
+    </form>
+  </div>
+  {% empty %}<p class="dim">Kein Tag offen.</p>{% endfor %}
+</section>
+<section class="card pad">
+  <h2>Keine Umgebung</h2>
+  {% for plain in plain_tags %}
+  <form class="tag" method="post" action="{% url 'tag_loeschen' plain.pk %}">{% csrf_token %}
+    <span class="st">{{ plain.tag }}</span>
+    <button class="link">Entfernen</button>
+  </form>
+  {% empty %}<p class="dim">Noch keins.</p>{% endfor %}
+</section>
+<form class="section" method="post" action="{% url 'tags_laden' %}">{% csrf_token %}
+  <input type="hidden" name="product" value="{{ product.pk }}">
+  <button class="btn">Tags neu laden</button>
+</form>
+{% endif %}
+{% endblock %}

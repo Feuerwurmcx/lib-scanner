@@ -63,7 +63,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class DojoClient:
     def __init__(self, base_url: str, token: str, timeout: int = 60) -> None:
-        self._base = _checked_base(base_url)
+        self._base = checked_base(base_url)
         self._token = _checked_token(token)
         self._timeout = timeout
         self._opener = urllib.request.build_opener(_NoRedirect)
@@ -292,12 +292,15 @@ def _read(response, limit: int, deadline: float) -> bytes:
     return b"".join(chunks)
 
 
-def _checked_base(base_url: str) -> str:
+def checked_base(base_url: str) -> str:
+    """``base_url`` without trailing slash; raises DojoError if it cannot be used."""
     try:
         url = urllib.parse.urlsplit(base_url)
         url.port  # raises for a port that is no number
         usable = (url.scheme in ("http", "https") and bool(url.hostname)
-                  and "@" not in url.netloc and not url.query and not url.fragment
+                  and "@" not in url.netloc
+                  # also an empty query or fragment, which urlsplit does not report
+                  and "?" not in base_url and "#" not in base_url
                   and all(33 <= ord(c) != 127 for c in base_url))
     except ValueError:
         usable = False

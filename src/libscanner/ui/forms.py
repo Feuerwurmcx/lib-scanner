@@ -1,0 +1,120 @@
+"""The forms of the settings page and what may be entered in them.
+
+Context, namespace, selector and container end up as arguments of ``kubectl``:
+nothing may look like an option.
+"""
+import re
+import unicodedata
+
+from django import forms
+
+from libscanner.ui.cluster import Target
+from libscanner.ui.dojo import DojoError, checked_base
+
+
+def _has_control_characters(value: str) -> bool:
+    return any(unicodedata.category(c) in ("Cc", "Cs") for c in value)
+
+
+def _check_printable(value: str, label: str) -> None:
+    if _has_control_characters(value):
+        raise forms.ValidationError("%s enthält Steuerzeichen." % label)
+
+
+def _check_argument(value: str, label: str) -> str:
+    _check_printable(value, label)
+    if value.startswith("-"):
+        raise forms.ValidationError("%s darf nicht mit „-“ beginnen." % label)
+    return value
+
+
+class AddressForm(forms.Form):
+    dojo_url = forms.CharField(label="DefectDojo-URL",
+                               error_messages={"required": "Trag die Adresse ein."})
+
+    def clean_dojo_url(self) -> str:
+        try:
+            return checked_base(self.cleaned_data["dojo_url"])
+        except DojoError as exc:
+            raise forms.ValidationError(str(exc))
+
+
+class TargetForm(forms.Form):
+    """One row; a row that is left empty is no target."""
+
+    context = forms.CharField(required=False)
+    namespace = forms.CharField(required=False)
+    selector = forms.CharField(required=False)
+
+    def clean_context(self) -> str:
+        return _check_argument(self.cleaned_data["context"], "Kontext")
+
+    def clean_namespace(self) -> str:
+        return _check_argument(self.cleaned_data["namespace"], "Namespace")
+
+    def clean_selector(self) -> str:
+        return _check_argument(self.cleaned_data["selector"], "Selektor")
+
+    def clean(self) -> dict:
+        data = super().clean()
+        if (not self.errors and not data.get("namespace")
+                and (data.get("context") or data.get("selector"))):
+            raise forms.ValidationError("Namespace fehlt.")
+        return data
+
+
+class _TargetFormSet(forms.BaseFormSet):
+    def clean(self) -> None:
+        self.targets = []
+        if any(self.errors):
+            return
+        for form in self.forms:
+            data = form.cleaned_data
+            if self._should_delete_form(form) or not data.get("namespace"):
+                continue
+            target = Target(data["context"], data["namespace"], data["selector"])
+            if target in self.targets:
+                raise forms.ValidationError("Zwei Ziele sind gleich.")
+            self.targets.append(target)
+        if not self.targets:
+            raise forms.ValidationError("Eine Umgebung braucht mindestens ein Ziel.")
+
+
+TargetFormSet = forms.formset_factory(TargetForm, formset=_TargetFormSet, extra=2,
+                                      can_delete=True, max_num=50, validate_max=True)
+
+
+class EnvironmentForm(forms.Form):
+    tag = forms.CharField(strip=False, error_messages={"required": "Tag fehlt."})
+    ignored = forms.CharField(label="Ignorierte Container", required=False, strip=False)
+
+    def __init__(self, *args, known_tags=(), with_tag=True, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._known_tags = known_tags
+        if not with_tag:  # the tag of an environment stays
+            del self.fields["tag"]
+
+    def clean_tag(self) -> str:
+        tag = self.cleaned_data["tag"]
+        _check_printable(tag, "Tag")
+        # tags are compared exactly; only what was typed by hand is trimmed
+        if tag not in self._known_tags:
+            tag = tag.strip()
+        if not tag:
+            raise forms.ValidationError("Tag fehlt.")
+        return tag
+
+    def clean_ignored(self) -> list:
+        value = self.cleaned_data["ignored"]
+        _check_printable(value, "Container")
+        names = [n for n in re.split(r"[,\s]+", value) if n]
+        return list(dict.fromkeys(_check_argument(n, "Container") for n in names))
+
+
+class PlainTagForm(forms.Form):
+    tag = forms.CharField(strip=False, error_messages={"required": "Tag fehlt."})
+
+    def clean_tag(self) -> str:
+        tag = self.cleaned_data["tag"]
+        _check_printable(tag, "Tag")
+        return tag

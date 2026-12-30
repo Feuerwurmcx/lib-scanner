@@ -2,6 +2,7 @@ import pytest
 
 PAGES = [("/laeufe/", "Läufe"), ("/findings/", "Findings"), ("/verlauf/", "Verlauf"),
          ("/einstellungen/", "Einstellungen")]
+pytestmark = pytest.mark.django_db  # the settings page reads the database
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
     "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")

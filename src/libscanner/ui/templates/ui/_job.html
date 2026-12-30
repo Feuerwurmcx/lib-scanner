@@ -1,0 +1,7 @@
+{% comment %}A running job. Needs job, page (the URL to show once it is over) and poll.{% endcomment %}
+{% if job %}<div class="card pad job" role="status"{% if poll %} data-job-url="{% url 'vorgang' job.pk %}" data-job-done="{{ page }}"{% endif %}>
+  <strong>Ein Vorgang läuft</strong>
+  <span class="dim" data-job-progress>{{ job.progress }}</span>
+  <div class="bar"><i></i></div>
+  {% if not poll %}<p class="dim">Lade die Seite neu, um den Stand zu sehen.</p>{% endif %}
+</div>{% endif %}

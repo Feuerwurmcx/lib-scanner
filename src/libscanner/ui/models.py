@@ -1,0 +1,158 @@
+"""What the web interface keeps in its database.
+
+Settings, runs and closures belong to a product. A closure is the record of a
+change in DefectDojo, so nothing that is deleted takes one with it.
+"""
+import hashlib
+import json
+
+from django.db import models
+
+from libscanner.ui.cluster import Target
+
+RUNNING = "laeuft"
+ABORTED = "abgebrochen"
+
+
+def _default_ignored() -> list:
+    return ["istio-proxy"]
+
+
+class Product(models.Model):
+    dojo_url = models.TextField()
+    dojo_id = models.IntegerField()
+    name = models.TextField()
+    known_tags = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["dojo_url", "dojo_id"],
+                                               name="product_once")]
+
+
+class Config(models.Model):
+    """The one row of settings that belong to no product."""
+
+    dojo_url = models.TextField(blank=True)
+    product = models.ForeignKey(Product, models.SET_NULL, null=True, blank=True,
+                                related_name="+")
+
+    @classmethod
+    def load(cls) -> "Config":
+        return cls.objects.get_or_create(pk=1)[0]
+
+
+class Environment(models.Model):
+    product = models.ForeignKey(Product, models.CASCADE, related_name="environments")
+    tag = models.TextField()
+    ignored_containers = models.JSONField(default=_default_ignored, blank=True)
+
+    class Meta:
+        ordering = ["tag"]
+        constraints = [models.UniqueConstraint(fields=["product", "tag"],
+                                               name="environment_once")]
+
+    def signature(self) -> str:
+        """Changes whenever a check of this environment would read something else."""
+        targets = sorted([t.context, t.namespace, t.selector] for t in self.targets.all())
+        text = json.dumps([targets, sorted(set(self.ignored_containers))])
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class ClusterTarget(models.Model):
+    environment = models.ForeignKey(Environment, models.CASCADE, related_name="targets")
+    context = models.TextField(blank=True)  # "": the current context of kubectl
+    namespace = models.TextField()
+    selector = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["pk"]
+
+    def to_target(self) -> Target:
+        return Target(self.context, self.namespace, self.selector)
+
+
+class PlainTag(models.Model):
+    """A tag that is known not to name an environment."""
+
+    product = models.ForeignKey(Product, models.CASCADE, related_name="plain_tags")
+    tag = models.TextField()
+
+    class Meta:
+        ordering = ["tag"]
+        constraints = [models.UniqueConstraint(fields=["product", "tag"],
+                                               name="plain_tag_once")]
+
+
+class Job(models.Model):
+    """One background job, see ``jobs``."""
+
+    RUNNING = RUNNING
+    DONE = "fertig"
+    FAILED = "fehler"
+    ABORTED = ABORTED
+    STATUSES = [(s, s) for s in (RUNNING, DONE, FAILED, ABORTED)]
+
+    product = models.ForeignKey(Product, models.PROTECT, related_name="jobs")
+    kind = models.CharField(max_length=20)
+    status = models.CharField(max_length=20, choices=STATUSES, default=RUNNING)
+    progress = models.TextField(blank=True)
+    message = models.TextField(blank=True)
+    started = models.DateTimeField(auto_now_add=True)
+    finished = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(
+            fields=["status"], condition=models.Q(status=RUNNING), name="one_running_job")]
+
+
+class Run(models.Model):
+    STATUSES = [(s, s) for s in (RUNNING, "gueltig", "ungueltig", "fehler", ABORTED)]
+
+    product = models.ForeignKey(Product, models.PROTECT, related_name="runs")
+    job = models.ForeignKey(Job, models.SET_NULL, null=True, blank=True, related_name="runs")
+    environment_tag = models.TextField()
+    selector = models.TextField(blank=True)
+    container = models.TextField(blank=True)
+    directory = models.TextField(blank=True)
+    status = models.CharField(max_length=20, choices=STATUSES, default=RUNNING)
+    problems = models.JSONField(default=list, blank=True)
+    pods = models.JSONField(default=list, blank=True)
+    created = models.DateTimeField(auto_now_add=True)
+
+
+class Report(models.Model):
+    run = models.ForeignKey(Run, models.CASCADE, related_name="reports")
+    tag = models.TextField()
+    coverage = models.TextField(blank=True)
+    data = models.JSONField()  # the form of report.build_report
+    created = models.DateTimeField(auto_now_add=True)
+
+
+class EnvCheck(models.Model):
+    """What was installed in an environment at one time."""
+
+    environment = models.ForeignKey(Environment, models.CASCADE, related_name="checks")
+    signature = models.CharField(max_length=64)  # Environment.signature() at that time
+    sets = models.JSONField(null=True, blank=True)  # PackageSet.to_dict(); None: failed
+    error = models.TextField(blank=True)
+    created = models.DateTimeField(auto_now_add=True)
+
+
+class Closure(models.Model):
+    STATUSES = [(s, s) for s in (
+        "geschlossen", "fehlgeschlagen", "uebersprungen", "wieder_offen")]
+
+    product = models.ForeignKey(Product, models.PROTECT, related_name="closures")
+    job = models.ForeignKey(Job, models.SET_NULL, null=True, blank=True,
+                            related_name="closures")
+    finding_id = models.TextField()
+    vuln_id = models.TextField(blank=True)
+    package = models.TextField(blank=True)
+    version = models.TextField(blank=True)
+    reason = models.TextField(blank=True)
+    comment = models.TextField(blank=True)
+    evidence = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=20, choices=STATUSES)
+    message = models.TextField(blank=True)
+    created = models.DateTimeField(auto_now_add=True)
+    checked = models.DateTimeField(null=True, blank=True)

@@ -67,6 +67,9 @@ def run_ui(data_dir: str, port: int, open_browser: bool, kubectl: str) -> int:
         _err("Für die Oberfläche fehlen Pakete. Installiere sie mit: %s" % INSTALL_HINT)
         return 1
 
+    if not data_dir.strip():  # abspath would turn it into the current directory
+        _err("--data darf nicht leer sein. Gib ein Verzeichnis an oder lass die Option weg.")
+        return 1
     os.umask(0o077)
     data_dir = os.path.abspath(os.path.expanduser(data_dir))
     try:
@@ -96,9 +99,19 @@ def _serve(data_dir: str, port: int, open_browser: bool, kubectl: str) -> int:
     from django.core.management import call_command
 
     django.setup()
-    call_command("migrate", verbosity=0, interactive=False)
 
+    from django.db import Error as DatabaseError
+
+    from libscanner.ui import jobs
     from libscanner.ui.server import make_server
+
+    try:
+        call_command("migrate", verbosity=0, interactive=False)
+        jobs.abort_leftovers()
+    except (DatabaseError, sqlite3.Error) as exc:
+        _err("Die Datenbank %s lässt sich nicht verwenden: %s"
+             % (os.path.join(data_dir, "ui.db"), exc))
+        return 1
 
     try:
         server = make_server(HOST, port)

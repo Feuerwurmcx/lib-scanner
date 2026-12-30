@@ -8,16 +8,22 @@ from django.core.servers.basehttp import ThreadedWSGIServer, WSGIRequestHandler
 from django.core.wsgi import get_wsgi_application
 from django.http import HttpResponseBadRequest
 
+from libscanner.ui.middleware import CONTENT_SECURITY_POLICY
+
 
 class _StaticFiles(StaticFilesHandler):
-    """Static files bypass the middleware, so the host has to be checked here."""
+    """Static files bypass the middleware, so host and headers are handled here."""
 
     def get_response(self, request):
         try:
             request.get_host()
         except DisallowedHost:
-            return HttpResponseBadRequest()
-        return super().get_response(request)
+            response = HttpResponseBadRequest()
+        else:
+            response = super().get_response(request)
+        response["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
 
 
 class _RequestHandler(WSGIRequestHandler):
