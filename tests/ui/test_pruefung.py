@@ -11,7 +11,7 @@ from libscanner.ui import jobs, services
 from libscanner.ui.models import EnvCheck, Environment, Job, Report, Run
 from libscanner.ui.rules import evaluate
 from libscanner.verdict import VERDICTS
-from test_laeufe import (_findings, _report, _setup, _valid_run,  # noqa: F401
+from test_laeufe import (_findings, _report, _setup, _start, _valid_run,  # noqa: F401
                          data_dir, kubectl)
 
 
@@ -338,24 +338,47 @@ def test_a_report_without_one_does_not_hide_a_failed_check(client, cluster):
         "/findings/").content.decode()
 
 
+@pytest.mark.parametrize("older", [True, False])
 def test_a_result_that_cannot_be_stored_leaves_the_job_and_is_shown(
-        job_db, client, kubectl, dojo, cluster, monkeypatch, capsys):
+        job_db, client, kubectl, dojo, cluster, monkeypatch, capsys, older):
     product, target = _setup(dojo)
     _findings(dojo)
     cluster.pods = [FakePod("web-1", labels={"app": "web"})]
     run = _valid_run(client, target)
-    services.check_environments(Job.objects.create(product=product, kind="pruefung",
-                                                   status=Job.DONE), [target.environment])
+    if older:
+        _check(product, target.environment)
+    real = services._store_check
 
     def locked(*args):
-        raise OperationalError("database is locked")
+        raise OperationalError("database is <locked>")
 
     monkeypatch.setattr(services, "_store_check", locked)
     _report(client, run)
 
     assert Job.objects.get(kind="bericht").status == Job.DONE and Report.objects.count() == 1
-    assert DONE_BUT in client.get("/findings/").content.decode()
-    assert "database is locked" in capsys.readouterr().err
+    assert "database is <locked>" in capsys.readouterr().err
+    _start(client, target)  # a run after it must not push the notice away
+    for page in _pages(client):
+        assert DONE_BUT in page and NO_REPORT not in page
+        assert "database is &lt;locked&gt;" in page
+
+    monkeypatch.setattr(services, "_store_check", real)
+    _check(product, target.environment)
+    for page in _pages(client):
+        assert DONE_BUT not in page
+
+
+def test_an_environment_added_after_a_good_report_is_not_called_unfinished(
+        job_db, client, kubectl, dojo, cluster):
+    product, target = _setup(dojo)
+    _findings(dojo)
+    cluster.pods = [FakePod("web-1", labels={"app": "web"})]
+    _report(client, _valid_run(client, target))
+    _env(product, "prod")
+
+    for page in _pages(client):
+        assert DONE_BUT not in page
+    assert Job.objects.get(kind="bericht").message == ""
 
 
 @pytest.mark.django_db

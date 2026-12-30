@@ -115,20 +115,19 @@ def _runs_page(request, run_form=None, report_form=None, error=""):
             report_form=report_form,
             # a page is reloaded when a job ends; what went wrong must be on it
             last_job=product.jobs.filter(kind__in=("lauf", "bericht")).order_by("-pk").first())
-        _explain_last_report(product, context)
+        _add_unfinished_check(product, context)
     return render(request, "ui/laeufe.html", context)
 
 
-def _explain_last_report(product, context):
-    """A failed job "bericht" may have stored its report: then only the check is missing."""
+def _add_unfinished_check(product, context):
+    """The same notice as on the Findings page, also after a later run."""
+    states = [services.environment_state(e) for e in product.environments.order_by("pk")]
+    context["unfinished"] = services.unfinished_check(product, states)
     job = context["last_job"]
+    # a failed job "bericht" with its report only missed the check, which the notice says
     if (job and job.kind == "bericht" and job.status in (Job.FAILED, Job.ABORTED)
             and services.has_report(job)):
-        states = [services.environment_state(e) for e in product.environments.all()]
-        unfinished = services.unfinished_check(product, states)
-        context["report_stored"] = True
-        if not unfinished:  # checked since: nothing left to say
-            context["last_job"] = None
+        context["last_job"] = None
 
 
 @require_safe

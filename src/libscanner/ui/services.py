@@ -304,15 +304,21 @@ def _check_after_report(job: Job) -> None:
         environments = list(job.product.environments.all())
         if environments:
             check_environments(job, environments)
-    except Exception:
+    except Exception as exc:
         jobs.print_traceback()
+        lost = not environments  # not even they could be read
         # an older check must not pass for the one that failed
         for environment in environments:
             try:
                 _store_check(environment.pk, environment.signature(), None, jobs.UNEXPECTED,
                              timezone.now())
-            except Exception:  # unfinished_check still tells the pages
+            except Exception:
                 jobs.print_traceback()
+                lost = True
+        if lost:
+            # nothing else would show it; saved with the end of the job
+            job.message = clients.scrub(
+                "Das Ergebnis der Prüfung ließ sich nicht speichern: %s" % exc)
 
 
 def start_check(product: Product) -> Job:
@@ -396,7 +402,8 @@ def unfinished_check(product: Product,
     if job is None:
         return None
     behind = [s for s in states if s.checked is None or s.checked < job.started]
-    if job.status == Job.DONE:  # an environment added since is simply not checked yet
+    # after a good job an environment without a check was added since: nothing is missing
+    if job.status == Job.DONE and not job.message:
         behind = [s for s in behind if s.checked]
     return UnfinishedCheck(job, behind) if behind else None
 

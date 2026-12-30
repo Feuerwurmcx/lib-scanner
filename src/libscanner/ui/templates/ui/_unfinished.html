@@ -1,0 +1,8 @@
+{% comment %}A check that did not finish, so an older one counts. Needs unfinished.{% endcomment %}
+{% if unfinished %}<div class="card pad error" role="alert">
+  <strong>{% if unfinished.job.kind == "bericht" %}Der Bericht ist da, die Umgebungsprüfung danach wurde nicht fertig.{% else %}Die letzte Umgebungsprüfung ist nicht fertig geworden.{% endif %}</strong>
+  {% if unfinished.job.message %}<p class="message">{{ unfinished.job.message }}</p>{% endif %}
+  <ul>{% for state in unfinished.behind %}
+    <li>{{ state.tag }}: {% if state.checked %}es zählt weiter die Prüfung vom {{ state.checked|date:"d.m.Y H:i" }}{% else %}noch nicht geprüft{% endif %}</li>{% endfor %}
+  </ul>
+</div>{% endif %}

@@ -41,6 +41,9 @@ def start(product, kind: str, work: Callable[[Job], None],
     ``prepare(job)`` runs at once, in the transaction that creates the job: what
     it writes exists exactly when the job does.
 
+    What ``work`` leaves in ``job.message`` is saved with the end of a job that
+    succeeds: something it could not do, but that did not make it fail.
+
     Not to be called inside a transaction: the thread would not see the job.
     """
     with _starting:
@@ -88,8 +91,9 @@ def _run(job_id: int, work: Callable[[Job], None]) -> None:
     status, message = Job.FAILED, UNEXPECTED
     try:
         try:
-            work(Job.objects.get(pk=job_id))
-            status, message = Job.DONE, ""
+            job = Job.objects.get(pk=job_id)
+            work(job)
+            status, message = Job.DONE, job.message
         except KNOWN_ERRORS as exc:
             message = clients.scrub(str(exc)) or type(exc).__name__
     except BaseException:  # also SystemExit: the thread ends either way
