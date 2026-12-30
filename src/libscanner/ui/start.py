@@ -55,16 +55,31 @@ def acquire_lock(data_dir: str) -> sqlite3.Connection:
     return lock
 
 
-def run_ui(data_dir: str, port: int, open_browser: bool, kubectl: str) -> int:
-    """Serve the web interface until Ctrl+C. Returns the exit code."""
+def requirements_problem() -> str:
+    """Why the interface cannot run with this Python; "" if it can."""
     if sys.version_info < (3, 10):
-        _err("Die Oberfläche braucht Python 3.10 oder neuer und: %s" % INSTALL_HINT)
-        return 1
+        return "Die Oberfläche braucht Python 3.10 oder neuer und: %s" % INSTALL_HINT
     try:
         import django  # noqa: F401
         import packaging  # noqa: F401
     except ImportError:
-        _err("Für die Oberfläche fehlen Pakete. Installiere sie mit: %s" % INSTALL_HINT)
+        return "Für die Oberfläche fehlen Pakete. Installiere sie mit: %s" % INSTALL_HINT
+    return ""
+
+
+def port_problem(port: int, error: OSError) -> str:
+    """What to say if the server cannot listen on the port."""
+    if error.errno == errno.EADDRINUSE:
+        return "Port %d ist schon belegt. Wähle mit --port einen anderen." % port
+    return ("Port %d lässt sich nicht öffnen (%s). Wähle mit --port einen anderen."
+            % (port, error.strerror or error))
+
+
+def run_ui(data_dir: str, port: int, open_browser: bool, kubectl: str) -> int:
+    """Serve the web interface until Ctrl+C. Returns the exit code."""
+    problem = requirements_problem()
+    if problem:
+        _err(problem)
         return 1
 
     if not data_dir.strip():  # abspath would turn it into the current directory
@@ -116,11 +131,7 @@ def _serve(data_dir: str, port: int, open_browser: bool, kubectl: str) -> int:
     try:
         server = make_server(HOST, port)
     except OSError as exc:
-        if exc.errno == errno.EADDRINUSE:
-            _err("Port %d ist schon belegt. Wähle mit --port einen anderen." % port)
-        else:
-            _err("Port %d lässt sich nicht öffnen (%s). Wähle mit --port einen anderen."
-                 % (port, exc.strerror or exc))
+        _err(port_problem(port, exc))
         return 1
     url = "http://%s:%d/" % (HOST, server.server_port)
     try:

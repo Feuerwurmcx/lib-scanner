@@ -281,6 +281,10 @@ Browser. Strg+C beendet sie.
    oder `prod`), und ein oder mehrere Ziele aus Kontext, Namespace und
    Label-Selektor. Tragen Sie alle Namespaces ein, deren Images in dieses
    Produkt gescannt werden. Einen fehlenden kann das Werkzeug nicht erkennen.
+   **Ignorierte Container** (Vorgabe: `istio-proxy`) sind Container, die die
+   Prüfung in dieser Umgebung nie liest. Ein Paket, das nur noch dort
+   installiert ist, sperrt „Behoben“ deshalb **nicht**. Tragen Sie nur
+   Container ein, deren Images nicht in dieses Produkt gescannt werden.
 4. **Tags** einordnen: Jedes andere Tag an einem Finding, etwa ein Modulname,
    muss als „Keine Umgebung“ eingetragen sein.
 
@@ -290,11 +294,17 @@ Bericht erstellen (wie `report`, mit DefectDojo als Quelle).
 
 ### Was die Prüfung im Cluster tut
 
-Nach jedem Bericht, auf Knopfdruck und nötigenfalls vor dem Schließen liest die
-Oberfläche, welche Pakete in den laufenden Containern **aller eingetragenen
-Umgebungen** installiert sind, **auch in prod**. Sie liest nur: `kubectl get`
-und `kubectl exec` mit `ls`, `cat` und `find`. Nichts wird in den Pod
-geschrieben, und das Mess-Kit ist dafür nicht nötig.
+Nach jedem Bericht und auf Knopfdruck liest die Oberfläche, welche Pakete in
+den laufenden Containern **aller eingetragenen Umgebungen** installiert sind,
+**auch in prod**. Vor dem Schließen liest sie nur bei „Behoben“ neu, und nur
+die Umgebungen, deren Tag an den angehakten Findings steht und deren letzte
+Prüfung fehlt, fehlgeschlagen oder älter als 60 Minuten ist.
+
+Sie liest nur: `kubectl get` und `kubectl exec` mit `ls`, `cat` und `find`.
+Nichts wird in den Pod geschrieben, und das Mess-Kit ist dafür nicht nötig.
+Container, deren Name unter „Ignorierte Container“ steht (Vorgabe:
+`istio-proxy`), liest sie **nie**, auch nicht als Init-Container. Ein Paket, das
+nur dort noch installiert ist, fällt nicht auf.
 
 Anders ist nur ein Lauf: Er ruft wie `collect` das Mess-Kit im gemessenen Pod
 auf und führt dabei dessen Exec-Probes einmal aus. Das Mess-Kit gehört

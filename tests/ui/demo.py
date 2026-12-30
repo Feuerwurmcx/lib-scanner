@@ -10,6 +10,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import socket
 import sys
 import tempfile
 from datetime import timedelta
@@ -20,11 +21,14 @@ sys.path[:0] = [str(_HERE.parents[1] / "src"), str(_HERE.parent), str(_HERE)]
 
 import fake_kubectl  # noqa: E402
 from fake_dojo import FakeDojo, fake_finding  # noqa: E402
+from libscanner.cli import _port  # noqa: E402
 from libscanner.ui import start  # noqa: E402
 
 EVERYWHERE = ("dev", "preprod", "prod")
 _PRODUCTS = [(1, "beispiel-app"), (2, "beispiel-zweite")]
 _WAIT = 120  # seconds for one background job
+SIGNALS = tuple(getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP")
+                if hasattr(signal, name))
 
 
 def _finding(number, cve, package, version, severity, tags=EVERYWHERE, kind="rpm"):
@@ -239,7 +243,7 @@ def _seed(dojo, many, refused):
 def _arguments(argv):
     parser = argparse.ArgumentParser(
         prog="demo.py", description="Die Oberfläche mit Beispieldaten ausprobieren.")
-    parser.add_argument("--port", type=int, default=0, metavar="N",
+    parser.add_argument("--port", type=_port, default=0, metavar="N",
                         help="Port auf 127.0.0.1 (Vorgabe: ein freier)")
     parser.add_argument("--leer", action="store_true",
                         help="ohne Einstellungen, Läufe und Verlauf beginnen")
@@ -285,8 +289,37 @@ def _say(text):
     print(text, flush=True)
 
 
+def _ignore_signals():
+    for number in SIGNALS:
+        signal.signal(number, signal.SIG_IGN)
+
+
 def _interrupt(signum, frame):
+    _ignore_signals()  # a second Ctrl+C must not cut the cleanup short
     raise KeyboardInterrupt
+
+
+def _clean_up(data_dir):
+    """Remove the temporary directory, after the jobs that may still write into it."""
+    jobs = sys.modules.get("libscanner.ui.jobs")  # None: none can have been started
+    if jobs:
+        try:
+            jobs.wait_idle(_WAIT)
+        except TimeoutError:
+            pass  # remove what there is
+    shutil.rmtree(data_dir, ignore_errors=True)
+
+
+def _port_is_free(port):
+    """Asked before the sample data is built; the server asks again when it starts."""
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as the server does
+        try:
+            probe.bind((start.HOST, port))
+        except OSError as exc:
+            print(start.port_problem(port, exc), file=sys.stderr, flush=True)
+            return False
+    return True
 
 
 def main(argv=None):
@@ -294,8 +327,14 @@ def main(argv=None):
     if os.name == "nt":
         _say("Der Vorführbetrieb braucht macOS oder Linux.")
         return 1
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, _interrupt)  # all of them remove the temporary directory
+    problem = start.requirements_problem()
+    if problem:
+        print(problem, file=sys.stderr, flush=True)
+        return 1
+    if args.port and not _port_is_free(args.port):
+        return 1
+    for number in SIGNALS:
+        signal.signal(number, _interrupt)  # all of them remove the temporary directory
     os.umask(0o077)
     delay = os.environ.get("LIB_SCANNER_DEMO_DELAY", "1.5")
     os.environ["LIB_SCANNER_DEMO_DELAY"] = "0"
@@ -328,7 +367,8 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 0
     finally:
-        shutil.rmtree(data_dir, ignore_errors=True)
+        _ignore_signals()
+        _clean_up(data_dir)
 
 
 if __name__ == "__main__":

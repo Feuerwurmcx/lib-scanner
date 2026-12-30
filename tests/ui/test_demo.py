@@ -4,6 +4,7 @@ import os
 import queue
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -14,6 +15,9 @@ from pathlib import Path
 
 import pytest
 
+import demo as demo_module
+from libscanner.ui import start as start_module
+
 DEMO = Path(__file__).with_name("demo.py")
 REAL_TOKEN = "0123456789abcdef0123456789abcdef01234567"
 
@@ -23,7 +27,7 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="the demo starts its kub
 class Demo:
     """``demo.py`` as a process, in an environment that looks like a working day."""
 
-    def __init__(self, tmp_path, *options):
+    def __init__(self, tmp_path, *options, **extra_env):
         self.tmp, self.home = tmp_path / "tmp", tmp_path / "home"
         self.marker = tmp_path / "real-kubectl-was-run"
         trap = tmp_path / "bin"
@@ -38,19 +42,20 @@ class Demo:
                    http_proxy="http://127.0.0.1:1", LIB_SCANNER_DEMO_DELAY="0")
         for name in ("LIB_SCANNER_UI_DATA", "LIB_SCANNER_UI_KUBECTL", "DJANGO_SETTINGS_MODULE"):
             env.pop(name, None)
+        env.update(extra_env)
         self.errors = open(tmp_path / "stderr", "w+")
         self.process = subprocess.Popen(
             [sys.executable, str(DEMO), *options], env=env, stdout=subprocess.PIPE,
             stderr=self.errors, text=True, encoding="utf-8")
         self.output = []
-        self.url = self._wait_for_address()
+        self.url = ""
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.pages = []
         self.token = ""
 
-    def _wait_for_address(self):
+    def wait_for_address(self):
         lines = queue.Queue()
 
         def read():
@@ -69,7 +74,8 @@ class Demo:
             self.output.append(line)
             found = re.search(r"läuft auf (http://127\.0\.0\.1:\d+)/", line)
             if found:
-                return found.group(1)
+                self.url = found.group(1)
+                return self
 
     def get(self, path):
         with self.opener.open(self.url + path, timeout=30) as response:
@@ -80,13 +86,14 @@ class Demo:
         self.pages.append(page)
         return page
 
-    def post(self, path, fields):
+    def post(self, path, fields, wait=True):
         data = urllib.parse.urlencode(
             dict(fields, csrfmiddlewaretoken=self.token), doseq=True).encode("utf-8")
         with self.opener.open(self.url + path, data, timeout=30) as response:
             page = response.read().decode("utf-8")
         self.pages.append(page)
-        self.idle()
+        if wait:
+            self.idle()
         return page
 
     def idle(self):
@@ -121,9 +128,9 @@ class Demo:
 def start(tmp_path):
     started = []
 
-    def make(*options):
-        started.append(Demo(tmp_path, *options))
-        return started[0]
+    def make(*options, **extra_env):
+        started.append(Demo(tmp_path, *options, **extra_env))  # ended also if it hangs
+        return started[-1].wait_for_address()
 
     yield make
     for demo in started:
@@ -245,3 +252,87 @@ def test_the_demo_switches_add_pages_and_a_refused_token(start):
         assert "ließ sich nicht aktualisieren" in page and "HTTP 401" in page
     assert 'class="report"' in demo.get("/laeufe/")
     demo.stop()
+
+
+def _refused(tmp_path, *options, **extra_env):
+    """A demo that ends at once: ``(exit code, output, errors)``; nothing is left."""
+    demo = Demo(tmp_path, *options, **extra_env)
+    try:
+        code = demo.process.wait(60)
+        output = demo.process.stdout.read()
+        demo.errors.seek(0)
+        errors = demo.errors.read()
+        assert "Traceback" not in errors, errors
+        assert "Baue die Beispieldaten" not in output
+        assert not list(demo.tmp.iterdir())
+        return code, output, errors
+    finally:
+        demo.kill()
+
+
+@pytest.mark.parametrize("port", ["70000", "-1", "x"])
+def test_an_impossible_port_is_a_usage_error(tmp_path, port):
+    code, _, errors = _refused(tmp_path, "--port=" + port)
+
+    assert code == 2 and "--port" in errors
+
+
+def test_a_taken_port_is_reported_before_the_sample_data_is_built(tmp_path):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+
+        code, _, errors = _refused(tmp_path, "--port", str(port))
+
+    assert code == 1 and "Port %d ist schon belegt" % port in errors
+
+
+def test_without_the_extra_ui_it_names_the_install_command(tmp_path):
+    missing = tmp_path / "without-django"
+    missing.mkdir()
+    (missing / "django.py").write_text("raise ImportError('not installed')\n")
+
+    code, _, errors = _refused(tmp_path, PYTHONPATH=str(missing))
+
+    assert code == 1 and start_module.INSTALL_HINT in errors
+
+
+def test_ctrl_c_twice_during_a_job_leaves_nothing_behind(start):
+    demo = start(LIB_SCANNER_DEMO_DELAY="1")
+    page = demo.get("/laeufe/")
+    target = _value(page, r'<option value="(\d+)"[^>]*>dev:')
+    demo.post("/laeufe/neu/", {"target": target, "selector": "app=beispiel",
+                               "container": "app"}, wait=False)
+
+    demo.process.send_signal(signal.SIGINT)
+    time.sleep(0.3)
+    demo.stop()
+
+
+def test_the_first_signal_makes_the_later_ones_count_for_nothing():
+    before = {number: signal.getsignal(number) for number in demo_module.SIGNALS}
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            demo_module._interrupt(signal.SIGINT, None)
+        assert all(signal.getsignal(n) == signal.SIG_IGN for n in demo_module.SIGNALS)
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
+
+def test_the_cleanup_waits_for_what_a_job_still_writes(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+
+    class Jobs:
+        @staticmethod
+        def wait_idle(timeout):
+            (data / "laeufe").mkdir(parents=True)  # as a run that ends late
+            (data / "laeufe" / "pod.json").write_text("{}")
+
+    monkeypatch.setitem(sys.modules, "libscanner.ui.jobs", Jobs)
+
+    demo_module._clean_up(str(data))
+
+    assert not data.exists()
