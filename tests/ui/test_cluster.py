@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 
 import pytest
@@ -215,6 +216,27 @@ def test_timeout_is_not_checkable():
     assert "Zeitüberschreitung" in result.problems["pypi"]
 
 
+@pytest.mark.parametrize("code", [126, 127])
+def test_ls_exit_code_of_the_shell_is_not_a_missing_directory(code):
+    error = (code, "ls: cannot access '/x': No such file or directory")
+    result = read_one(errors={"ls": error})
+    assert result.rpm is None
+    assert result.problems["rpm"].startswith("kubectl ist fehlgeschlagen (Exit %d)" % code)
+
+
+def test_rpm_database_reason_is_a_german_sentence():
+    result = read_one(rpm=None)
+    assert result.problems["rpm"] == (
+        "Die rpm-Datenbank im Container ist nicht lesbar (no package database found).")
+
+
+def test_find_unable_to_restore_working_directory_is_harmless():
+    result = read_one(errors=find_error(
+        "find: Failed to restore initial working directory: /root: Permission denied"))
+    assert result.pypi == PYPI and result.problems == {}
+    assert result.unreadable == []
+
+
 def find_error(*lines, rc=1):
     return {"find": (rc, "\n".join(lines + ("command terminated with exit code %d" % rc,)))}
 
@@ -243,6 +265,9 @@ def test_find_vanished_file_is_harmless():
     find_error("find: '/root': Permission denied (and more)"),
     find_error("find: '/root': Permission denied\rfind: '/x': Input/output error"),
     find_error(),  # exit 1 without any find message
+    find_error("find: something: Permission denied"),
+    find_error("find: Failed to restore initial working directory: /root: Input/output error"),
+    find_error("find: '/': Permission denied"),  # nothing at all was searched
     find_error("find: '/root': Permission denied", rc=137),
 ])
 def test_find_other_error_blocks(errors):
@@ -252,13 +277,12 @@ def test_find_other_error_blocks(errors):
 
 
 @pytest.mark.parametrize("output", [
-    b"/a/sqlparse-0.5.3.dist-info",  # cut off
-    b"/a/sqlparse-0.5.3.dist-info\0/a/dja",
-    b"sqlparse-0.5.3.dist-info\0",  # not a path
-    b"/a/sqlparse-0.5.3.dist-info\0\0",
-    b"/a/sqlparse-0.5.3.dist-info\0/a/.dist-info\0",
-    b"/a/~ip-23.0.dist-info\0",  # pip's leftover: which package is it?
-    b"/a/something.txt\0",
+    b"sqlparse-0.5.3.dist-info\0/.\0",  # not a path
+    b"/a/sqlparse-0.5.3.dist-info\0\0/.\0",
+    b"/a/sqlparse-0.5.3.dist-info\0/a/.dist-info\0/.\0",
+    b"/a/~ip-23.0.dist-info\0/.\0",  # pip's leftover: which package is it?
+    b"/a/something.txt\0/.\0",
+    b"/.\0/a/sqlparse-0.5.3.dist-info\0",  # the marker is not the end
 ])
 def test_unparsable_find_output_blocks_pypi(output):
     result = read_one(found=output)
@@ -266,9 +290,120 @@ def test_unparsable_find_output_blocks_pypi(output):
     assert result.rpm == RPM
 
 
+@pytest.mark.parametrize("output", [
+    b"",  # everything lost
+    b"/a/sqlparse-0.5.3.dist-info\0",  # cut right behind an entry
+    b"/a/sqlparse-0.5.3.dist-info\0/a/dja",  # cut inside a name
+    b"/a/sqlparse-0.5.3.dist-info\0/.",  # cut inside the marker
+])
+def test_find_output_without_end_marker_is_not_checkable_and_not_cached(output):
+    cluster = FakeCluster([FakePod("web-1", [FakeContainer(found=output)]), FakePod("web-2")])
+    first, second = read(cluster)
+    assert first.pypi is None and first.problems["pypi"].startswith("Die Ausgabe von find")
+    assert second.pypi == PYPI
+
+
 def test_image_without_python_packages():
-    result = read_one(found=[])
+    result = read_one(found=b"/.\0")
     assert result.pypi == {} and result.problems == {}
+
+
+FIND = ["env", "LC_ALL=C", "find", "/", "/.",
+        "(", "-path", "/proc", "-o", "-path", "/sys", "-o", "-path", "/dev",
+        "-o", "-path", "/lsrec", ")", "-prune",
+        "-o", "-path", "/.", "-prune", "-print0",
+        "-o", "(", "-name", "*.dist-info", "-o", "-name", "*.egg-info",
+        "-o", "-name", "*.whl", "-o", "-name", "*.egg", ")", "-print0"]
+
+
+def test_find_command():
+    cluster = FakeCluster([FakePod("web-1")])
+    read(cluster)
+    (argv,) = [a for a in cluster.exec_calls() if "find" in a]
+    assert argv[argv.index("--") + 1:] == FIND
+
+
+@pytest.mark.skipif(shutil.which("find") is None, reason="needs find")
+def test_find_expression_on_a_real_tree(tmp_path):
+    root = str(tmp_path)
+    for directory in ("site/a-1.0.dist-info", "proc/p-1.0.dist-info", "sys/s-1.0.dist-info",
+                      "dev/d-1.0.dist-info", "lsrec/l-1.0.dist-info", "deep/proc"):
+        (tmp_path / directory).mkdir(parents=True)
+    (tmp_path / "deep/proc/b-2.0.egg-info").write_text("")
+    (tmp_path / "c-3.0-py3-none-any.whl").write_text("")
+    # the same expression with the root replaced by the temporary tree
+    argv = [root if a == "/" else root + a if a.startswith("/") else a for a in FIND]
+    out = subprocess.run(argv, stdout=subprocess.PIPE, check=True).stdout.decode()
+    entries = out.split("\0")
+    assert entries[-2:] == [root + "/.", ""]  # the marker comes last
+    assert sorted(entries[:-2]) == [root + "/c-3.0-py3-none-any.whl",
+                                    root + "/deep/proc/b-2.0.egg-info",
+                                    root + "/site/a-1.0.dist-info"]
+
+
+@pytest.mark.parametrize("change", [
+    dict(mounts=[{"name": "plugins", "mountPath": "/opt/plugins"}]),
+    dict(command=["python3"]),
+    dict(args=["worker"]),
+    dict(run_as_user=0),
+    dict(digest="sha256:bbb"),
+])
+def test_other_settings_are_read_again(change):
+    cluster = FakeCluster([FakePod("web-1"), FakePod("web-2", [FakeContainer(**change)])])
+    read(cluster)
+    assert cluster.exec_calls("web-2")
+
+
+def test_run_as_user_of_the_pod_counts():
+    cluster = FakeCluster([
+        FakePod("web-1"),
+        FakePod("web-2", run_as_user=1000),
+        # the container's own value wins: same as web-2
+        FakePod("web-3", [FakeContainer(run_as_user=1000)], run_as_user=2000)])
+    read(cluster)
+    assert cluster.exec_calls("web-2") and not cluster.exec_calls("web-3")
+
+
+def test_sub_path_counts_but_service_account_mount_does_not():
+    def mounted(*mounts):
+        return [FakeContainer(mounts=[{"name": n, "mountPath": p, "subPath": s}
+                                      for n, p, s in mounts])]
+
+    token = "/var/run/secrets/kubernetes.io/serviceaccount"
+    cluster = FakeCluster([
+        FakePod("web-1", mounted(("a", "/data", "one"), ("kube-api-access-1", token, ""))),
+        FakePod("web-2", mounted(("a", "/data", "one"))),
+        FakePod("web-3", mounted(("a", "/data", "two")))])
+    read(cluster)
+    assert not cluster.exec_calls("web-2")
+    assert cluster.exec_calls("web-3")
+
+
+def test_identical_settings_in_another_target_are_not_read():
+    def pod(name, namespace):
+        return FakePod(name, [FakeContainer(
+            mounts=[{"name": name, "mountPath": "/data"}], command=["python3"],
+            args=["worker"], run_as_user=1000)], namespace=namespace)
+
+    cluster = FakeCluster([pod("web-1", "NAMESPACE"), pod("job-1", "NAMESPACE-2")])
+    reader = ClusterReader("kubectl", runner=cluster)
+    reader.read_target(TARGET, ())
+    (second,) = reader.read_target(Target("kontext", "NAMESPACE-2"), ())
+    assert not cluster.exec_calls("job-1")
+    assert second.rpm == RPM and second.pypi == PYPI
+
+
+@pytest.mark.parametrize("broken,program", [("find", "cat"), ("cat", "find")])
+def test_complete_half_is_reused(broken, program):
+    cluster = FakeCluster([
+        FakePod("web-1", [FakeContainer(errors={broken: (1, "boom")})]),
+        FakePod("web-2")])
+    first, second = read(cluster)
+    assert first.problems
+    assert second.rpm == RPM and second.pypi == PYPI and second.problems == {}
+    again = cluster.exec_calls("web-2")
+    assert any(broken in a for a in again)
+    assert not any(program in a for a in again)
 
 
 def test_no_pods():

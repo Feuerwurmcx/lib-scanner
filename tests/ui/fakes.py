@@ -25,7 +25,10 @@ class FakeContainer:
     ``rpm`` (packages as for ``make_rpmdb``; None: no database at all) and
     ``found`` (paths that ``find`` prints, or its raw output) are enough for
     most tests. ``listings`` (directory to file names) and ``files`` (path to
-    content) replace what is derived from ``rpm``. ``errors`` maps a program
+    content) replace what is derived from ``rpm``. Paths given as ``found`` are
+    followed by the end marker ``/.``; raw output is printed as it is.
+    ``mounts`` (``volumeMounts`` entries), ``command``, ``args`` and
+    ``run_as_user`` go into the pod's spec. ``errors`` maps a program
     (``ls``, ``cat``, ``find``) to ``(exit code, stderr)``; a failing ``find``
     still prints its output, the others print nothing.
     """
@@ -41,6 +44,10 @@ class FakeContainer:
     listings: Optional[Dict[str, List[str]]] = None
     files: Optional[Dict[str, bytes]] = None
     errors: Dict[str, Tuple[int, str]] = field(default_factory=dict)
+    mounts: Sequence[dict] = ()
+    command: Optional[List[str]] = None
+    args: Optional[List[str]] = None
+    run_as_user: Optional[int] = None
 
     def __post_init__(self) -> None:
         listings, files = {}, {}
@@ -55,7 +62,21 @@ class FakeContainer:
     def find_output(self) -> bytes:
         if isinstance(self.found, bytes):
             return self.found
-        return b"".join(path.encode("utf-8") + b"\0" for path in self.found)
+        return b"".join(path.encode("utf-8") + b"\0" for path in [*self.found, "/."])
+
+    def spec(self) -> dict:
+        entry = {"name": self.name}
+        if self.restart_policy:
+            entry["restartPolicy"] = self.restart_policy
+        if self.mounts:
+            entry["volumeMounts"] = list(self.mounts)
+        if self.command is not None:
+            entry["command"] = self.command
+        if self.args is not None:
+            entry["args"] = self.args
+        if self.run_as_user is not None:
+            entry["securityContext"] = {"runAsUser": self.run_as_user}
+        return entry
 
     def status(self) -> Optional[dict]:
         if self.state == "none":
@@ -77,17 +98,17 @@ class FakePod:
     labels: Dict[str, str] = field(default_factory=dict)
     phase: str = "Running"
     deleting: bool = False
+    run_as_user: Optional[int] = None  # of the pod's securityContext
 
     def item(self) -> dict:
         meta = {"name": self.name, "namespace": self.namespace, "labels": dict(self.labels)}
         if self.deleting:
             meta["deletionTimestamp"] = "2026-11-19T12:00:00Z"
         spec, status = {}, {"phase": self.phase}
+        if self.run_as_user is not None:
+            spec["securityContext"] = {"runAsUser": self.run_as_user}
         for c in self.containers:
-            entry = {"name": c.name}
-            if c.restart_policy:
-                entry["restartPolicy"] = c.restart_policy
-            spec.setdefault(_SPEC_KEYS[c.kind], []).append(entry)
+            spec.setdefault(_SPEC_KEYS[c.kind], []).append(c.spec())
             if c.status() is not None:
                 status.setdefault(_STATE_KEYS[c.kind], []).append(c.status())
         return {"metadata": meta, "spec": spec, "status": status}

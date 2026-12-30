@@ -22,19 +22,32 @@ _CONTAINER_KINDS = (("init", "initContainers", "initContainerStatuses"),
                     ("container", "containers", "containerStatuses"),
                     ("ephemeral", "ephemeralContainers", "ephemeralContainerStatuses"))
 
+_SERVICE_ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
 _DIGEST_RE = re.compile(r"sha256:[0-9A-Za-z]+$")
 _ENV = ["env", "LC_ALL=C"]
+# "kubectl exec" can lose or cut its output and still exit 0. The second start
+# point "/." is walked last and only prints itself, so its entry at the end shows
+# that the list is whole. It is pruned: nothing below it (/./proc) is walked.
+_MARKER = "/."
 _FIND = _ENV + [
-    "find", "/",
+    "find", "/", _MARKER,
     "(", "-path", "/proc", "-o", "-path", "/sys", "-o", "-path", "/dev",
-    "-o", "-path", "/lsrec", ")", "-prune", "-o",
-    "(", "-name", "*.dist-info", "-o", "-name", "*.egg-info",
+    "-o", "-path", "/lsrec", ")", "-prune",
+    "-o", "-path", _MARKER, "-prune", "-print0",
+    "-o", "(", "-name", "*.dist-info", "-o", "-name", "*.egg-info",
     "-o", "-name", "*.whl", "-o", "-name", "*.egg", ")", "-print0",
 ]
 # stderr of find: its paths are chosen by whoever built the image, so only
 # whole lines of a known harmless form count
 _EXIT_LINE_RE = re.compile(r"command terminated with exit code [0-9]+")
-_FIND_HARMLESS_RE = re.compile(r"find: (.+): (Permission denied|No such file or directory)")
+_FIND_HARMLESS_RE = re.compile(
+    r"""find: (['‘"]?/.*): (Permission denied|No such file or directory)""")
+# GNU find cannot go back to the directory it was started in (a WORKDIR that this
+# user may not read). That is no path it searched, so it leaves nothing out, and
+# the end marker shows that the search was finished. Harmless, and not a
+# directory for "unreadable".
+_FIND_CWD_RE = re.compile(
+    r"""find: Failed to restore initial working directory: ['‘"]?/.*: Permission denied""")
 _QUOTES = (("'", "'"), ("‘", "’"), ('"', '"'))
 
 _SUFFIXES = (".dist-info", ".egg-info", ".whl", ".egg")
@@ -111,7 +124,7 @@ def _trim(text: str) -> str:
 
 
 def _failure(code: int, stderr: str) -> CollectError:
-    return CollectError("kubectl (Exit %s): %s" % (code, _trim(stderr)))
+    return CollectError("kubectl ist fehlgeschlagen (Exit %s): %s" % (code, _trim(stderr)))
 
 
 def _exec(kc: Kubectl, prefix: List[str], command: List[str],
@@ -124,13 +137,14 @@ def _list_dir(kc: Kubectl, prefix: List[str], directory: str) -> Optional[List[s
     code, out, err = _exec(kc, prefix, _ENV + ["ls", "-a", directory], timeout=60)
     if code != 0:
         lines = [ln for ln in err.split("\n") if not _EXIT_LINE_RE.fullmatch(ln)]
-        if (len(lines) == 1 and lines[0].startswith("ls:")
+        # ls itself exits with 1 (busybox) or 2 (GNU), not with 126 or 127
+        if (code in (1, 2) and len(lines) == 1 and lines[0].startswith("ls:")
                 and lines[0].endswith("No such file or directory")):
             return None
         raise _failure(code, err)
     names = out.decode("utf-8", errors="surrogateescape").split("\n")
     if names.pop() or "." not in names:
-        raise CollectError("unvollständige Ausgabe von ls für %s" % directory)
+        raise CollectError("Die Ausgabe von ls für %s ist unvollständig." % directory)
     return [n for n in names if n not in (".", "..")]
 
 
@@ -154,10 +168,11 @@ def _unreadable_paths(code: int, stderr: str) -> List[str]:
     if code == 0:
         return []
     lines = [ln for ln in stderr.split("\n") if not _EXIT_LINE_RE.fullmatch(ln)]
-    matches = [_FIND_HARMLESS_RE.fullmatch(ln) for ln in lines]
-    if code != 1 or not matches or not all(matches):
+    paths = [ln for ln in lines if not _FIND_CWD_RE.fullmatch(ln)]
+    matches = [_FIND_HARMLESS_RE.fullmatch(ln) for ln in paths]
+    if code != 1 or not lines or not all(matches):
         # show the lines that block, not the harmless ones before them
-        other = [ln for ln, match in zip(lines, matches) if not match]
+        other = [ln for ln, match in zip(paths, matches) if not match]
         raise _failure(code, "\n".join(other) or stderr)
     denied = set()
     for match in matches:
@@ -168,6 +183,8 @@ def _unreadable_paths(code: int, stderr: str) -> List[str]:
             if len(path) > 1 and path.startswith(opening) and path.endswith(closing):
                 path = path[1:-1]
                 break
+        if path == "/":  # then nothing at all was searched
+            raise _failure(code, stderr)
         denied.add(path)
     return sorted(denied)
 
@@ -176,13 +193,14 @@ def _read_pypi(kc: Kubectl, prefix: List[str]) -> Tuple[Dict[str, List[str]], Li
     code, out, err = _exec(kc, prefix, _FIND)
     unreadable = _unreadable_paths(code, err)
     entries = out.decode("utf-8", errors="replace").split("\0")
-    if entries.pop():
-        raise CollectError("unvollständige Ausgabe von find")
+    if entries[-2:] != [_MARKER, ""]:
+        raise CollectError("Die Ausgabe von find ist unvollständig: das Ende fehlt.")
+    del entries[-2:]
     versions = {}  # type: Dict[str, Set[str]]
     for entry in entries:
         found = dist_name(entry) if entry.startswith("/") else None
         if found is None:
-            raise CollectError("kein Paketname erkennbar in der Ausgabe von find: %r"
+            raise CollectError("In der Ausgabe von find ist kein Paketname erkennbar: %r"
                                % _trim(entry))
         versions.setdefault(found[0], set()).add(found[1])
     return {name: sorted(seen) for name, seen in versions.items()}, unreadable
@@ -204,14 +222,33 @@ def _not_running(label: str, status: dict) -> PackageSet:
     return PackageSet(label, None, None, {"rpm": reason, "pypi": reason}, [])
 
 
+def _share_key(spec: dict, pod_user: Optional[int], image_id: Optional[str]) -> Optional[str]:
+    """Containers with the same key show the same packages; None: read it itself.
+
+    The image alone does not decide that: mounted volumes, the command and the
+    user change what is installed or can be read.
+    """
+    digest = _DIGEST_RE.search(image_id or "")
+    if not digest:
+        return None
+    mounts = sorted((m.get("mountPath") or "", m.get("subPath") or "")
+                    for m in spec.get("volumeMounts") or []
+                    if m.get("mountPath") != _SERVICE_ACCOUNT)
+    user = (spec.get("securityContext") or {}).get("runAsUser")
+    return json.dumps([digest.group(0), mounts, spec.get("command"), spec.get("args"),
+                       pod_user if user is None else user])
+
+
 class ClusterReader:
-    """Reads each image digest once, also across targets."""
+    """Reads the packages of containers with the same image and settings once,
+    also across targets."""
 
     def __init__(self, kubectl: str, runner: Callable = subprocess.run) -> None:
         self.kubectl = kubectl
         self.runner = runner
-        # digest -> (rpm, pypi, unreadable), complete results only
-        self._cache = {}  # type: Dict[str, Tuple[Packages, Packages, List[str]]]
+        # share key -> result, each kind for itself and only if complete
+        self._rpm = {}  # type: Dict[str, Dict[str, List[str]]]
+        self._pypi = {}  # type: Dict[str, Tuple[Dict[str, List[str]], List[str]]]
 
     def _kubectl(self, context: str) -> Kubectl:
         return Kubectl([self.kubectl], context, self.runner)
@@ -260,6 +297,7 @@ class ClusterReader:
         if metadata.get("deletionTimestamp") or status.get("phase") in _FINISHED:
             return []
         result = []
+        pod_user = (pod["spec"].get("securityContext") or {}).get("runAsUser")
         for kind, spec_key, status_key in _CONTAINER_KINDS:
             statuses = {s["name"]: s for s in status.get(status_key) or []}
             for spec in pod["spec"].get(spec_key) or []:
@@ -271,8 +309,8 @@ class ClusterReader:
                 state = current.get("state") or {}
                 if "running" in state:
                     prefix = ["exec", "-n", namespace, metadata["name"], "-c", name, "--"]
-                    result.append(self._read_container(kc, prefix, label,
-                                                       current.get("imageID")))
+                    key = _share_key(spec, pod_user, current.get("imageID"))
+                    result.append(self._read_container(kc, prefix, label, key))
                     continue
                 if kind == "ephemeral":
                     continue
@@ -284,25 +322,28 @@ class ClusterReader:
         return result
 
     def _read_container(self, kc: Kubectl, prefix: List[str], label: str,
-                        image_id: Optional[str]) -> PackageSet:
-        match = _DIGEST_RE.search(image_id or "")
-        digest = match.group(0) if match else None
-        if digest in self._cache:
-            rpm, pypi, unreadable = self._cache[digest]
-            return PackageSet(label, _copy(rpm), _copy(pypi), {}, list(unreadable))
-
+                        key: Optional[str]) -> PackageSet:
         result = PackageSet(label, None, None, {}, [])
-        try:
-            result.rpm = _read_rpm(kc, prefix)
-        except RpmDbError as exc:
-            result.problems["rpm"] = "rpm-Datenbank nicht lesbar: %s" % exc
-        except CollectError as exc:
-            result.problems["rpm"] = str(exc)
-        try:
-            result.pypi, result.unreadable = _read_pypi(kc, prefix)
-        except CollectError as exc:
-            result.problems["pypi"] = str(exc)
-        if digest and not result.problems:
-            self._cache[digest] = (_copy(result.rpm), _copy(result.pypi),
-                                   list(result.unreadable))
+        if key in self._rpm:
+            result.rpm = _copy(self._rpm[key])
+        else:
+            try:
+                result.rpm = _read_rpm(kc, prefix)
+                if key:
+                    self._rpm[key] = _copy(result.rpm)
+            except RpmDbError as exc:
+                result.problems["rpm"] = (
+                    "Die rpm-Datenbank im Container ist nicht lesbar (%s)." % exc)
+            except CollectError as exc:
+                result.problems["rpm"] = str(exc)
+        if key in self._pypi:
+            packages, unreadable = self._pypi[key]
+            result.pypi, result.unreadable = _copy(packages), list(unreadable)
+        else:
+            try:
+                result.pypi, result.unreadable = _read_pypi(kc, prefix)
+                if key:
+                    self._pypi[key] = (_copy(result.pypi), list(result.unreadable))
+            except CollectError as exc:
+                result.problems["pypi"] = str(exc)
         return result
