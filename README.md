@@ -333,7 +333,9 @@ Kommentar gehen an DefectDojo; verknüpfte Jira-Tickets können sich mitändern.
 
 Eine Prüfung, die älter als 60 Minuten ist, wird vor dem Schließen wiederholt.
 Ergibt die Prüfung dann etwas anderes, als die Seite gezeigt hat, wird das
-Finding übersprungen, damit kein überholter Kommentar in DefectDojo landet.
+Finding übersprungen, damit es nicht mit einem überholten Kommentar geschlossen
+wird. Alle angehakten Findings bekommen denselben Kommentar: Wird eines davon
+übersprungen, kann die Zeile über sein Paket trotzdem bei den anderen stehen.
 Laufende Workloads sind alles, was die Prüfung sieht: CronJobs zwischen zwei
 Läufen oder auf null skalierte Deployments fehlen. Fertige Init-Container werden
 nicht gelesen: Steckt die alte Version noch in einem davon, läuft sie beim
