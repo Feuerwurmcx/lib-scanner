@@ -23,6 +23,7 @@ class Product(models.Model):
     dojo_id = models.IntegerField()
     name = models.TextField()
     known_tags = models.JSONField(default=list, blank=True)
+    tags_loaded = models.DateTimeField(null=True, blank=True)  # None: never
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["dojo_url", "dojo_id"],
@@ -60,12 +61,15 @@ class Environment(models.Model):
 
 class ClusterTarget(models.Model):
     environment = models.ForeignKey(Environment, models.CASCADE, related_name="targets")
-    context = models.TextField(blank=True)  # "": the current context of kubectl
+    # required: what the current context of kubectl is can change at any time
+    context = models.TextField()
     namespace = models.TextField()
     selector = models.TextField(blank=True)
 
     class Meta:
         ordering = ["pk"]
+        constraints = [models.CheckConstraint(condition=~models.Q(context=""),
+                                              name="target_has_context")]
 
     def to_target(self) -> Target:
         return Target(self.context, self.namespace, self.selector)
@@ -105,8 +109,23 @@ class Job(models.Model):
             fields=["status"], condition=models.Q(status=RUNNING), name="one_running_job")]
 
 
+def _known_status(statuses: list, name: str) -> models.CheckConstraint:
+    return models.CheckConstraint(
+        condition=models.Q(status__in=[s for s, _ in statuses]), name=name)
+
+
+_RUN_STATUSES = [(s, s) for s in (RUNNING, "gueltig", "ungueltig", "fehler", ABORTED)]
+_CLOSURE_STATUSES = [(s, s) for s in (
+    "gesendet", "geschlossen", "fehlgeschlagen", "uebersprungen", "wieder_offen")]
+
+
 class Run(models.Model):
-    STATUSES = [(s, s) for s in (RUNNING, "gueltig", "ungueltig", "fehler", ABORTED)]
+    RUNNING = RUNNING
+    VALID = "gueltig"
+    INVALID = "ungueltig"
+    FAILED = "fehler"
+    ABORTED = ABORTED
+    STATUSES = _RUN_STATUSES
 
     product = models.ForeignKey(Product, models.PROTECT, related_name="runs")
     job = models.ForeignKey(Job, models.SET_NULL, null=True, blank=True, related_name="runs")
@@ -118,6 +137,9 @@ class Run(models.Model):
     problems = models.JSONField(default=list, blank=True)
     pods = models.JSONField(default=list, blank=True)
     created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [_known_status(_RUN_STATUSES, "run_status")]
 
 
 class Report(models.Model):
@@ -139,8 +161,13 @@ class EnvCheck(models.Model):
 
 
 class Closure(models.Model):
-    STATUSES = [(s, s) for s in (
-        "geschlossen", "fehlgeschlagen", "uebersprungen", "wieder_offen")]
+    # written before the request to DefectDojo; if it stays, the result is unknown
+    SENT = "gesendet"
+    CLOSED = "geschlossen"
+    FAILED = "fehlgeschlagen"
+    SKIPPED = "uebersprungen"
+    REOPENED = "wieder_offen"
+    STATUSES = _CLOSURE_STATUSES
 
     product = models.ForeignKey(Product, models.PROTECT, related_name="closures")
     job = models.ForeignKey(Job, models.SET_NULL, null=True, blank=True,
@@ -156,3 +183,6 @@ class Closure(models.Model):
     message = models.TextField(blank=True)
     created = models.DateTimeField(auto_now_add=True)
     checked = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [_known_status(_CLOSURE_STATUSES, "closure_status")]

@@ -145,6 +145,69 @@ def test_the_end_of_a_job_is_saved_on_a_second_attempt(job_db, monkeypatch, caps
     assert "database is locked" in capsys.readouterr().err
 
 
+def test_a_job_that_ended_meanwhile_does_not_break_the_start(job_db, monkeypatch):
+    product, real, calls = make_product(), Job.objects.create, []
+
+    def create(**fields):
+        calls.append(1)
+        if len(calls) == 1:  # the other job ends right after refusing us
+            raise IntegrityError("one_running_job")
+        return real(**fields)
+
+    monkeypatch.setattr(Job.objects, "create", create)
+    assert _run_to_end(product, lambda job: None).status == "fertig"
+
+
+def test_a_second_refusal_means_busy(job_db, monkeypatch):
+    def create(**fields):
+        raise IntegrityError("one_running_job")
+
+    monkeypatch.setattr(Job.objects, "create", create)
+    with pytest.raises(jobs.Busy):
+        jobs.start(make_product(), "test", lambda job: None)
+
+
+def test_a_job_whose_end_could_not_be_saved_is_ended_by_the_next_start(job_db, monkeypatch):
+    product, real = make_product(), jobs.timezone.now
+
+    def now():
+        if threading.current_thread() is not threading.main_thread():
+            raise OSError("database or disk is full")
+        return real()
+
+    monkeypatch.setattr(jobs.time, "sleep", lambda seconds: None)
+    stuck = _run_to_end(product, lambda job: monkeypatch.setattr(jobs.timezone, "now", now))
+    assert stuck.status == "laeuft"
+    monkeypatch.setattr(jobs.timezone, "now", real)
+    assert _run_to_end(product, lambda job: None).status == "fertig"
+    stuck = _job(stuck.pk)
+    assert stuck.status == "fehler" and stuck.finished is not None
+    assert "ließ sich nicht speichern" in stuck.message
+
+
+def test_a_terminal_that_cannot_be_written_does_not_stop_the_saving(job_db, monkeypatch):
+    real, failures = jobs.timezone.now, [OSError("database is locked")]
+
+    class Closed:
+        def write(self, text):
+            raise OSError("closed")
+
+        def flush(self):
+            raise OSError("closed")
+
+    def now():
+        if failures and threading.current_thread() is not threading.main_thread():
+            raise failures.pop()
+        return real()
+
+    def work(job):
+        monkeypatch.setattr(jobs.timezone, "now", now)
+        monkeypatch.setattr(jobs.sys, "stderr", Closed())
+
+    monkeypatch.setattr(jobs.time, "sleep", lambda seconds: None)
+    assert _run_to_end(make_product(), work).status == "fertig"
+
+
 def test_leftovers_of_an_earlier_start_are_aborted(db):
     product = make_product()
     running = Job.objects.create(product=product, kind="lauf")
@@ -152,7 +215,10 @@ def test_leftovers_of_an_earlier_start_are_aborted(db):
     run = Run.objects.create(product=product, job=running, environment_tag="dev")
     valid = Run.objects.create(product=product, job=done, environment_tag="dev",
                                status="gueltig")
+    sent = Closure.objects.create(product=product, job=running, finding_id="7", status="gesendet")
     assert jobs.abort_leftovers() == 1
+    sent.refresh_from_db()
+    assert sent.status == "gesendet"  # whether DefectDojo got it is not known
     running, run = _job(running.pk), Run.objects.get(pk=run.pk)
     assert (running.status, run.status) == ("abgebrochen", "abgebrochen")
     assert running.finished is not None
@@ -182,3 +248,23 @@ def test_the_state_of_a_job_as_json(client, db):
     assert response.json() == {"status": "laeuft", "progress": "3 Findings", "message": ""}
     assert client.post("/vorgang/%d.json" % job.pk).status_code == 405
     assert client.get("/vorgang/999.json").status_code == 404
+
+
+@pytest.mark.parametrize("model,fields", [
+    (Run, {"environment_tag": "dev"}),
+    (Closure, {"finding_id": "7"}),
+])
+def test_the_database_refuses_an_unknown_status(db, model, fields):
+    product = make_product()
+    for status in ("", "vielleicht"):
+        with pytest.raises(IntegrityError), transaction.atomic():
+            model.objects.create(product=product, status=status, **fields)
+    for status, _ in model.STATUSES:
+        model.objects.create(product=product, status=status, **fields)
+
+
+def test_the_status_values():
+    assert (Run.RUNNING, Run.VALID, Run.INVALID, Run.FAILED, Run.ABORTED) == (
+        "laeuft", "gueltig", "ungueltig", "fehler", "abgebrochen")
+    assert (Closure.SENT, Closure.CLOSED, Closure.FAILED, Closure.SKIPPED, Closure.REOPENED) == (
+        "gesendet", "geschlossen", "fehlgeschlagen", "uebersprungen", "wieder_offen")

@@ -3,7 +3,6 @@
 {% block content %}
 <h1>Einstellungen</h1>
 <p class="lead">Wo die Findings herkommen und wo ihre Versionen laufen. Alles bleibt auf diesem Rechner.</p>
-{% url 'einstellungen' as page %}
 {% include "ui/_job.html" %}
 {% if error %}<div class="card pad error" role="alert">{{ error }}</div>{% endif %}
 
@@ -21,6 +20,7 @@
     <p>Umgebungen und Tags gelten je Produkt.</p>
     {% if product %}<p>Gewählt: <strong>{{ product.name }}</strong></p>{% endif %}
     {% if product_error %}<p class="error">{{ product_error }}</p>{% endif %}
+    {% if config.dojo_url %}<p><a href="?neu=1">Neu laden</a> (Produkte und Kontexte)</p>{% endif %}
     {% if product_missing %}<p class="warn">Das gewählte Produkt ist für diesen Token nicht in der Liste.</p>{% endif %}
     {% if products is not None %}
     <input type="hidden" name="adresse" value="{{ config.dojo_url }}">
@@ -79,7 +79,7 @@
       <button class="btn">Keine Umgebung</button>
     </form>
   </div>
-  {% empty %}<p class="dim">Kein Tag offen.</p>{% endfor %}
+  {% empty %}<p class="dim">{% if not product.tags_loaded %}Die Tags wurden noch nicht geladen.{% elif not product.known_tags %}Die aktiven Findings haben keine Tags.{% else %}Kein Tag offen.{% endif %}</p>{% endfor %}
 </section>
 <section class="card pad">
   <h2>Keine Umgebung</h2>

@@ -1,12 +1,15 @@
 import html
 import re
+import sqlite3
+from html.parser import HTMLParser
 
 import pytest
+from django.db import IntegrityError, connection, transaction
 from django.test import Client
 
 from conftest import DOJO_URL, make_product
 from fake_dojo import fake_finding
-from libscanner.ui import clients, jobs
+from libscanner.ui import clients, jobs, services, views
 from libscanner.ui.cluster import Target
 from libscanner.ui.dojo import DojoError
 from libscanner.ui.models import (ClusterTarget, Config, EnvCheck, Environment, Job, PlainTag,
@@ -52,9 +55,51 @@ def _targets(environment):
     return sorted((t.context, t.namespace, t.selector) for t in environment.targets.all())
 
 
+class _Form(HTMLParser):
+    """What a browser would send for the form with this action, nothing changed."""
+
+    def __init__(self, page, action):
+        super().__init__()
+        self.action, self.data = action, None
+        self._inside, self._select, self._first = False, None, None
+        self.feed(page)
+        assert self.data is not None, "no form for " + action
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "form":
+            self._inside = attrs.get("action") == self.action
+            if self._inside:
+                self.data = {}
+        elif not self._inside:
+            return
+        elif tag == "input" and attrs.get("name"):
+            if attrs.get("type") != "checkbox" or "checked" in attrs:
+                self.data[attrs["name"]] = attrs.get("value", "on") or ""
+        elif tag == "select":
+            self._select, self._first = attrs["name"], True
+        elif tag == "option" and self._select:
+            if self._first or "selected" in attrs:
+                self.data[self._select] = attrs.get("value", "")
+            self._first = False
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._inside = False
+        elif tag == "select":
+            self._select = None
+
+
+def _rendered_form(client, environment):
+    """The edit form of the environment as the page delivers it, and its field prefix."""
+    action = PAGE + "umgebung/%d/" % environment.pk
+    return action, _Form(_page(client), action).data, "env%d-ziel-" % environment.pk
+
+
 def _make_env(product, tag="dev", namespace="NAMESPACE"):
     environment = Environment.objects.create(product=product, tag=tag)
-    ClusterTarget.objects.create(environment=environment, namespace=namespace)
+    ClusterTarget.objects.create(environment=environment, context="kontext",
+                                 namespace=namespace)
     return environment
 
 
@@ -220,7 +265,7 @@ def test_an_echoed_token_never_reaches_the_page_or_database(client, job_db, dojo
     assert token not in product.name + str(product.known_tags)
     dojo.status["products"] = 400
     dojo.error_body = "bad token " + token
-    page = _page(client)
+    page = _page(client, PAGE + "?neu=1")
     assert "HTTP 400" in page and token not in page
 
 
@@ -236,9 +281,7 @@ def test_switching_the_product_shows_the_other_environments(client, db, dojo):
     assert 'value="zwei"' in _page(client) and 'value="eins"' not in _page(client)
 
 
-def test_choosing_while_a_job_runs_starts_no_second_one(client, db, dojo):
-    other = make_product(dojo_id=9, chosen=False)
-    Job.objects.create(product=other, kind="lauf")
+def test_choosing_while_a_job_runs_starts_no_second_one(client, busy, dojo):
     client.post(PAGE + "adresse/", {"dojo_url": dojo.url})
     response = client.post(PAGE + "produkt/", {"dojo_id": "1", "adresse": dojo.url})
     assert response.status_code == 302
@@ -250,14 +293,14 @@ def test_choosing_while_a_job_runs_starts_no_second_one(client, db, dojo):
 def test_create_change_and_delete_an_environment_with_two_targets(client, db, cluster):
     product = make_product()
     cluster.contexts = ["kontext", "zwei"]
-    data = _env_data(product, [("kontext", " eins ", "app=a"), ("", "zwei", ""), ("", "", "")],
+    data = _env_data(product, [("kontext", " eins ", "app=a"), ("zwei", "zwei", ""), ("", "", "")],
                      tag="dev", ignored="istio-proxy, sidecar")
     response = client.post(PAGE + "umgebung/", data)
     assert (response.status_code, response["Location"]) == (302, PAGE)
     environment = Environment.objects.get()
     assert (environment.product, environment.tag) == (product, "dev")
     assert environment.ignored_containers == ["istio-proxy", "sidecar"]
-    assert _targets(environment) == [("", "zwei", ""), ("kontext", "eins", "app=a")]
+    assert _targets(environment) == [("kontext", "eins", "app=a"), ("zwei", "zwei", "")]
     assert environment.targets.get(namespace="eins").to_target() == Target("kontext", "eins",
                                                                            "app=a")
     page = _page(client)
@@ -266,7 +309,7 @@ def test_create_change_and_delete_an_environment_with_two_targets(client, db, cl
 
     before = environment.signature()
     prefix = "env%d" % environment.pk
-    data = _env_data(product, [("zwei", "drei", ""), ("", "zwei", "")], prefix=prefix,
+    data = _env_data(product, [("zwei", "drei", ""), ("zwei", "zwei", "")], prefix=prefix,
                      ignored="", delete=(1,))
     data[prefix + "-tag"] = "anders"  # the tag of an environment cannot be changed
     response = client.post(PAGE + "umgebung/%d/" % environment.pk, data)
@@ -304,7 +347,7 @@ def test_without_contexts_the_context_is_typed(client, db, cluster, monkeypatch)
     cluster_reader = clients.cluster_reader()
     cluster_reader.runner = broken
     monkeypatch.setattr(clients, "cluster_reader", lambda: cluster_reader)
-    page = _page(client)
+    page = _page(client, PAGE + "?neu=1")
     assert '<input type="text" name="neu-ziel-0-context"' in page
     assert "kubectl nicht ausführbar" in page
 
@@ -322,7 +365,7 @@ def test_without_contexts_the_context_is_typed(client, db, cluster, monkeypatch)
 ])
 def test_dangerous_values_are_refused_and_shown_again(client, db, field, value, label):
     product = make_product()
-    data = _env_data(product, [("", "NAMESPACE", "")], tag="dev")
+    data = _env_data(product, [("kontext", "NAMESPACE", "")], tag="dev")
     data[field] = value
     response = client.post(PAGE + "umgebung/", data)
     assert response.status_code == 200
@@ -334,8 +377,11 @@ def test_dangerous_values_are_refused_and_shown_again(client, db, field, value, 
 
 @pytest.mark.parametrize("targets,delete,message", [
     ([("", "", "")], (), "mindestens ein Ziel"),
-    ([("", "a", "")], (0,), "mindestens ein Ziel"),
-    ([("", "", "app=a")], (), "Namespace fehlt"),
+    ([("kontext", "a", "")], (0,), "mindestens ein Ziel"),
+    ([("kontext", "", "app=a")], (), "Namespace fehlt"),
+    ([("kontext", "", "")], (), "Namespace fehlt"),
+    ([("", "a", "")], (), "Kontext fehlt"),
+    ([("", "", "app=a")], (), "Kontext fehlt"),
     ([("k", "a", "x=1"), ("k", " a ", "x=1")], (), "Zwei Ziele sind gleich"),
 ])
 def test_targets_are_checked(client, db, targets, delete, message):
@@ -350,7 +396,7 @@ def test_an_environment_needs_a_tag_that_is_new(client, db):
     _make_env(product)
     for tag, message in (("", "Tag fehlt"), ("dev", "gibt es schon")):
         response = client.post(PAGE + "umgebung/",
-                               _env_data(product, [("", "a", "")], tag=tag))
+                               _env_data(product, [("kontext", "a", "")], tag=tag))
         assert message in response.content.decode()
     assert Environment.objects.count() == 1
 
@@ -358,7 +404,7 @@ def test_an_environment_needs_a_tag_that_is_new(client, db):
 def test_a_typed_tag_is_trimmed_but_a_known_one_kept_exactly(client, db):
     product = make_product(known_tags=["prod "])
     for tag in (" dev ", "prod "):
-        client.post(PAGE + "umgebung/", _env_data(product, [("", "a", "")], tag=tag))
+        client.post(PAGE + "umgebung/", _env_data(product, [("kontext", "a", "")], tag=tag))
     assert sorted(e.tag for e in Environment.objects.all()) == ["dev", "prod "]
 
 
@@ -366,7 +412,7 @@ def test_forms_of_another_product_are_refused(client, db):
     old = make_product(dojo_id=2, name="alt", chosen=False)
     environment = _make_env(old)
     make_product()
-    response = client.post(PAGE + "umgebung/", _env_data(old, [("", "a", "")], tag="prod"))
+    response = client.post(PAGE + "umgebung/", _env_data(old, [("kontext", "a", "")], tag="prod"))
     assert "Produkt wurde inzwischen gewechselt" in response.content.decode()
     response = client.post(PAGE + "tag/", {"product": old.pk, "tag": "modul"})
     assert "Produkt wurde inzwischen gewechselt" in response.content.decode()
@@ -381,7 +427,7 @@ def test_the_signature_ignores_the_order(db):
     two = Environment.objects.create(product=product, tag="b", ignored_containers=["y", "x"])
     for environment, names in ((one, ("n1", "n2")), (two, ("n2", "n1"))):
         for name in names:
-            ClusterTarget.objects.create(environment=environment, namespace=name)
+            ClusterTarget.objects.create(environment=environment, context="k", namespace=name)
     assert one.signature() == two.signature()
     before = one.signature()
     one.ignored_containers = ["x"]
@@ -424,7 +470,7 @@ def test_a_tag_is_environment_or_not_never_both(client, db):
         assert response.status_code == 302
     assert [t.tag for t in PlainTag.objects.all()] == ["modul"]
     response = client.post(PAGE + "umgebung/",
-                           _env_data(product, [("", "a", "")], tag="modul"))
+                           _env_data(product, [("kontext", "a", "")], tag="modul"))
     assert "keine Umgebung" in response.content.decode()
     assert Environment.objects.count() == 1
 
@@ -454,12 +500,13 @@ def test_a_failed_tag_job_is_shown(client, job_db, dojo):
     assert product.known_tags == ["alt"]
 
 
-def test_a_running_job_is_shown_and_polled(client, db):
+def test_a_running_job_is_shown_and_polled(client, busy):
     product = make_product()
-    job = Job.objects.create(product=product, kind="tags", progress="<b>läuft</b>")
+    jobs.report_progress(busy, "<b>läuft</b>")
     page = _page(client)
-    assert 'data-job-url="/vorgang/%d.json"' % job.pk in page
-    assert 'data-job-done="%s"' % PAGE in page
+    assert 'data-job-url="/vorgang/%d.json"' % busy.pk in page
+    assert re.search(r'<a [^>]*href=""[^>]*data-job-reload[^>]*hidden[^>]*>Fertig. Seite neu laden<',
+                     page)
     assert "&lt;b&gt;läuft&lt;/b&gt;" in page
     assert '<script src="/static/ui/ui.js" defer></script>' in page
     response = client.post(PAGE + "tags-laden/", {"product": product.pk})
@@ -490,3 +537,163 @@ def test_every_form_carries_the_csrf_token(client, db):
     assert len(forms) >= 7
     for form in forms:
         assert 'method="post"' in form and "csrfmiddlewaretoken" in form
+
+
+# --- saving an environment again ---------------------------------------------------
+
+def test_the_same_new_target_twice_stays(client, db, cluster):
+    """A double click on "Speichern": the second request must not drop the new row."""
+    environment = _make_env(make_product(), namespace="eins")
+    action, data, row = _rendered_form(client, environment)
+    assert data[row + "INITIAL_FORMS"] == "1" and data[row + "0-namespace"] == "eins"
+    data.update({row + "1-context": "kontext", row + "1-namespace": "zwei"})
+    for _ in range(3):
+        assert client.post(action, data).status_code == 302
+        assert _targets(environment) == [("kontext", "eins", ""), ("kontext", "zwei", "")]
+
+
+def test_the_same_new_target_from_a_second_tab(client, db):
+    environment = _make_env(make_product(), namespace="eins")
+    action, first, row = _rendered_form(client, environment)
+    second = dict(first)
+    for data in (first, second):  # both pages were loaded before the target existed
+        data.update({row + "1-context": "kontext", row + "1-namespace": "zwei"})
+        assert client.post(action, data).status_code == 302
+    assert _targets(environment) == [("kontext", "eins", ""), ("kontext", "zwei", "")]
+
+
+def test_an_environment_deleted_while_saving_stays_deleted(client, db, monkeypatch):
+    product = make_product()
+    environment = _make_env(product)
+    action, data, _ = _rendered_form(client, environment)
+    real = views._environment_forms
+
+    def delete_meanwhile(prefix, post=None, *args, **kwargs):
+        forms = real(prefix, post, *args, **kwargs)
+        if post is not None:
+            Environment.objects.all().delete()
+        return forms
+
+    monkeypatch.setattr(views, "_environment_forms", delete_meanwhile)
+    response = client.post(action, data)
+    assert "Umgebung wurde inzwischen gelöscht" in response.content.decode()
+    assert not Environment.objects.exists() and not ClusterTarget.objects.exists()
+
+
+# --- the context -------------------------------------------------------------------
+
+def test_no_context_is_preselected(client, db, cluster):
+    make_product()
+    cluster.contexts = ["kontext"]
+    action = PAGE + "umgebung/"
+    data = _Form(_page(client), action).data
+    assert data["neu-ziel-0-context"] == ""
+    assert "aktueller Kontext" not in _page(client)
+
+
+def test_the_database_refuses_a_target_without_context(db):
+    environment = Environment.objects.create(product=make_product(), tag="dev")
+    with pytest.raises(IntegrityError), transaction.atomic():
+        ClusterTarget.objects.create(environment=environment, namespace="a")
+
+
+# --- locks -------------------------------------------------------------------------
+
+def test_the_error_page_holds_no_write_lock(client, job_db, dojo, monkeypatch):
+    product = _chosen(dojo)
+    _make_env(product)
+    writes = []
+
+    def write_from_another_connection(*args, **kwargs):
+        other = sqlite3.connect(connection.settings_dict["NAME"], timeout=0.2)
+        try:
+            with other:
+                other.execute("UPDATE ui_product SET name = name")
+            writes.append("ok")
+        except sqlite3.OperationalError as exc:
+            writes.append(str(exc))
+        finally:
+            other.close()
+        return [(1, "app")]
+
+    monkeypatch.setattr(clients.DojoClient, "products", write_from_another_connection)
+    response = client.post(PAGE + "tag/", {"product": product.pk, "tag": "dev"})
+    assert "ist eine Umgebung" in response.content.decode()
+    assert writes == ["ok"]
+
+
+# --- the lists are kept for a while ------------------------------------------------
+
+def _asked(dojo, cluster):
+    return (len([r for r in dojo.requests if "/products/" in r]),
+            len([c for c in cluster.calls if "get-contexts" in c]))
+
+
+def test_the_lists_are_not_asked_for_again_at_once(client, db, dojo, cluster, monkeypatch):
+    product = _chosen(dojo)
+    _page(client)
+    client.post(PAGE + "tag/", {"product": product.pk, "tag": ""})  # a form error
+    client.post(PAGE + "adresse/", {"dojo_url": "x"})
+    _page(client)
+    assert _asked(dojo, cluster) == (1, 1)
+    assert 'href="?neu=1"' in _page(client)
+    _page(client, PAGE + "?neu=1")
+    assert _asked(dojo, cluster) == (2, 2)
+    later = services.time.monotonic() + 61
+    monkeypatch.setattr(services.time, "monotonic", lambda: later)
+    _page(client)
+    assert _asked(dojo, cluster) == (3, 3)
+
+
+def test_the_choice_after_the_page_asks_again_and_the_redirect_does_not(client, job_db, dojo,
+                                                                        cluster):
+    client.post(PAGE + "adresse/", {"dojo_url": dojo.url})
+    _page(client)
+    client.post(PAGE + "produkt/", {"dojo_id": "1", "adresse": dojo.url})
+    _page(client)
+    assert _asked(dojo, cluster)[0] == 2
+
+
+def test_another_token_or_address_asks_again(client, db, dojo, cluster, monkeypatch, token):
+    _chosen(dojo)
+    _page(client)
+    dojo.token = "anderer-token"
+    monkeypatch.setenv("DEFECTDOJO_TOKEN", dojo.token)
+    _page(client)
+    assert _asked(dojo, cluster)[0] == 2
+    monkeypatch.delenv("DEFECTDOJO_TOKEN")
+    assert "DEFECTDOJO_TOKEN ist nicht gesetzt." in _page(client)
+    monkeypatch.setenv("DEFECTDOJO_TOKEN", dojo.token)
+    client.post(PAGE + "adresse/", {"dojo_url": "https://other.invalid"})
+    client.post(PAGE + "adresse/", {"dojo_url": dojo.url})
+    _page(client)
+    assert _asked(dojo, cluster)[0] == 3
+
+
+def test_a_failed_request_is_not_kept(client, db, dojo, cluster):
+    _chosen(dojo)
+    dojo.status["products"] = 500
+    cluster_reader = clients.cluster_reader
+    assert "HTTP 500" in _page(client)
+    del dojo.status["products"]
+    assert "HTTP 500" not in _page(client)
+    assert _asked(dojo, cluster)[0] == 2
+    assert cluster_reader is clients.cluster_reader
+
+
+# --- the address and the tags ------------------------------------------------------
+
+def test_scheme_and_host_are_stored_in_lower_case(client, db):
+    client.post(PAGE + "adresse/", {"dojo_url": "HTTPS://Dojo.Example:8443/Dojo/"})
+    assert _config().dojo_url == "https://dojo.example:8443/Dojo"
+
+
+def test_never_loaded_and_no_tags_are_told_apart(client, job_db, dojo):
+    product = _chosen(dojo)
+    assert "Die Tags wurden noch nicht geladen" in _page(client)
+    client.post(PAGE + "tags-laden/", {"product": product.pk})
+    jobs.wait_idle(10)
+    page = _page(client)
+    assert "Die aktiven Findings haben keine Tags" in page and "noch nicht geladen" not in page
+    product.refresh_from_db()
+    assert product.tags_loaded is not None

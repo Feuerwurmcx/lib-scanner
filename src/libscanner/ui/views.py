@@ -13,7 +13,6 @@ from libscanner.ui.dojo import DojoError
 from libscanner.ui.forms import AddressForm, EnvironmentForm, PlainTagForm, TargetFormSet
 from libscanner.ui.models import ClusterTarget, Config, Environment, Job, PlainTag, Product
 
-_PRODUCTS_TIMEOUT = 10
 _SWITCHED = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts gespeichert."
 
 
@@ -52,28 +51,32 @@ def _unencrypted(url: str) -> bool:
         return True
 
 
-def _products(url: str):
+def _products(url: str, fresh: bool):
     """``(products of the DefectDojo, "")`` or ``(None, why not)``."""
     try:
-        client = clients.dojo_client(url, timeout=_PRODUCTS_TIMEOUT)
-        return [(i, clients.scrub(name)) for i, name in client.products()], ""
+        return services.products(url, fresh), ""
     except DojoError as exc:
         return None, clients.scrub(str(exc))
 
 
-def _contexts():
+def _contexts(fresh: bool):
     """``(contexts of kubectl, "")`` or ``(None, why not)``."""
     try:
-        return clients.cluster_reader().contexts(), ""
+        return services.contexts(fresh), ""
     except CollectError as exc:
         return None, clients.scrub(str(exc))
 
 
 def _environment_forms(prefix, data=None, environment=None, known_tags=(), tag=""):
-    """The form and the target rows of one environment, new or existing."""
+    """The form and the target rows of one environment, new or existing.
+
+    With ``data`` the rows get no initial values: Django skips an added row that
+    equals its initial one, and saving would then drop that target.
+    """
     initial, rows = {"ignored": "istio-proxy", "tag": tag}, []
     if environment:
         initial = {"ignored": ", ".join(environment.ignored_containers)}
+    if environment and data is None:
         rows = [{"context": t.context, "namespace": t.namespace, "selector": t.selector}
                 for t in environment.targets.all()]
     form = EnvironmentForm(data, prefix=prefix, initial=initial, known_tags=known_tags,
@@ -86,6 +89,7 @@ def _settings_page(request, address_form=None, new=None, changed=None, error="",
     """The settings page. ``new`` and ``changed`` (pk) carry forms with errors."""
     config = Config.load()
     product = config.product
+    fresh = request.GET.get("neu") == "1"  # the link "Neu laden"
     context = {
         "config": config,
         "token_set": clients.token_is_set(),
@@ -99,7 +103,7 @@ def _settings_page(request, address_form=None, new=None, changed=None, error="",
         "poll": request.method != "POST",
     }
     if config.dojo_url:
-        products, reason = _products(config.dojo_url)
+        products, reason = _products(config.dojo_url, fresh)
         context["products"] = products
         context["product_error"] = product_error or reason
         if products is not None and product:
@@ -113,7 +117,7 @@ def _settings_page(request, address_form=None, new=None, changed=None, error="",
         environments = list(product.environments.prefetch_related("targets"))
         plain = list(product.plain_tags.all())
         sorted_tags = {e.tag for e in environments} | {p.tag for p in plain}
-        contexts, context_error = _contexts()
+        contexts, context_error = _contexts(fresh)
         changed = changed or {}
         context.update(
             contexts=contexts,
@@ -147,6 +151,7 @@ def save_address(request):
         if url != config.dojo_url:
             config.dojo_url, config.product = url, None
             config.save()
+            services.forget_lists()
     return redirect("einstellungen")
 
 
@@ -155,7 +160,7 @@ def choose_product(request):
     url = Config.load().dojo_url
     if not url or request.POST.get("adresse") != url:
         return _settings_page(request, error="Die Adresse wurde inzwischen geändert.")
-    products, reason = _products(url)
+    products, reason = _products(url, fresh=True)
     if products is None:
         return _settings_page(request, product_error=reason)
     chosen = [(i, name) for i, name in products if str(i) == request.POST.get("dojo_id")]
@@ -187,23 +192,20 @@ def _current_product(request):
 
 def _save_environment(request, product, environment=None):
     """Create or change an environment from the POST data; else show the errors."""
-    prefix = "env%d" % environment.pk if environment else "neu"
-    form, targets = _environment_forms(prefix, request.POST, environment,
-                                       known_tags=product.known_tags)
+    pk = environment.pk if environment else None
+    form, targets = _environment_forms("env%d" % pk if pk else "neu", request.POST,
+                                       environment, known_tags=product.known_tags)
     valid = form.is_valid()
     if targets.is_valid() and valid:
-        # checked and written in one transaction: a tag is never both
+        # Checked and written in one transaction, so that a tag is never both.
+        # Nothing is rendered in here: that would hold the write lock.
         with transaction.atomic():
-            if environment is None:
-                tag = form.cleaned_data["tag"]
-                if product.environments.filter(tag=tag).exists():
-                    form.add_error("tag", "Die Umgebung „%s“ gibt es schon." % tag)
-                elif product.plain_tags.filter(tag=tag).exists():
-                    form.add_error("tag", "Das Tag „%s“ ist als „keine Umgebung“ eingetragen. "
-                                          "Entferne es dort zuerst." % tag)
-                else:
-                    environment = Environment(product=product, tag=tag)
-            if not form.errors:
+            if pk:
+                # it may have been deleted meanwhile; saving would bring it back
+                environment = Environment.objects.filter(pk=pk, product=product).first()
+            else:
+                environment = _new_environment(product, form)
+            if environment and not form.errors:
                 environment.ignored_containers = form.cleaned_data["ignored"]
                 environment.save()
                 environment.targets.all().delete()
@@ -212,9 +214,25 @@ def _save_environment(request, product, environment=None):
                                   namespace=t.namespace, selector=t.selector)
                     for t in targets.targets)
                 return redirect("einstellungen")
-    if environment:
-        return _settings_page(request, changed={environment.pk: (form, targets)})
+        if pk and environment is None:
+            return _settings_page(request, error="Die Umgebung wurde inzwischen gelöscht. Es "
+                                                 "wurde nichts gespeichert.")
+    if pk:
+        return _settings_page(request, changed={pk: (form, targets)})
     return _settings_page(request, new=(form, targets))
+
+
+def _new_environment(product, form):
+    """An unsaved environment with the tag of the form; None with an error if taken."""
+    tag = form.cleaned_data["tag"]
+    if product.environments.filter(tag=tag).exists():
+        form.add_error("tag", "Die Umgebung „%s“ gibt es schon." % tag)
+    elif product.plain_tags.filter(tag=tag).exists():
+        form.add_error("tag", "Das Tag „%s“ ist als „keine Umgebung“ eingetragen. "
+                              "Entferne es dort zuerst." % tag)
+    else:
+        return Environment(product=product, tag=tag)
+    return None
 
 
 @require_POST
@@ -247,11 +265,13 @@ def add_plain_tag(request):
     if not form.is_valid():
         return _settings_page(request, error=" ".join(form.errors["tag"]))
     tag = form.cleaned_data["tag"]
-    with transaction.atomic():
-        if product.environments.filter(tag=tag).exists():
-            return _settings_page(request, error="Das Tag „%s“ ist eine Umgebung. Lösch die "
-                                                 "Umgebung zuerst." % tag)
-        PlainTag.objects.get_or_create(product=product, tag=tag)
+    with transaction.atomic():  # render after it, not while it holds the write lock
+        taken = product.environments.filter(tag=tag).exists()
+        if not taken:
+            PlainTag.objects.get_or_create(product=product, tag=tag)
+    if taken:
+        return _settings_page(request, error="Das Tag „%s“ ist eine Umgebung. Lösch die "
+                                             "Umgebung zuerst." % tag)
     return redirect("einstellungen")
 
 

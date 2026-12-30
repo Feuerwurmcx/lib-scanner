@@ -22,8 +22,12 @@ from libscanner.ui.models import Job, Run
 KNOWN_ERRORS = (CollectError, DojoError, InvalidRun, OSError, ValueError)
 UNEXPECTED = "Unerwarteter Fehler, Einzelheiten im Terminal"
 _FINISH_ATTEMPTS = 3
+_NOT_SAVED = "Der Vorgang ist beendet, sein Ergebnis ließ sich nicht speichern."
 
 _threads = []  # type: list
+# held while a job row and its thread come into being, so that no other request
+# takes a row without a thread for a leftover
+_starting = threading.Lock()
 
 
 class Busy(Exception):
@@ -35,22 +39,31 @@ def start(product, kind: str, work: Callable[[Job], None]) -> Job:
 
     Not to be called inside a transaction: the thread would not see the job.
     """
-    try:
-        with transaction.atomic():
-            job = Job.objects.create(product=product, kind=kind)
-    except IntegrityError:
-        if not Job.objects.filter(status=Job.RUNNING).exists():
+    with _starting:
+        job = _create(product, kind)
+        thread = threading.Thread(target=_run, args=(job.pk, work), daemon=True,
+                                  name="job-%d" % job.pk)
+        try:
+            thread.start()
+        except BaseException:
+            _finish(job.pk, Job.FAILED, UNEXPECTED)
             raise
-        raise Busy()
-    thread = threading.Thread(target=_run, args=(job.pk, work), daemon=True,
-                              name="job-%d" % job.pk)
-    try:
-        thread.start()
-    except BaseException:
-        _finish(job.pk, Job.FAILED, UNEXPECTED)
-        raise
-    _threads[:] = [t for t in _threads if t.is_alive()] + [thread]
+        _threads[:] = [t for t in _threads if t.is_alive()] + [thread]
     return job
+
+
+def _create(product, kind: str) -> Job:
+    """The row of a new job; a second attempt, then Busy."""
+    for attempt in (1, 2):
+        try:
+            with transaction.atomic():
+                return Job.objects.create(product=product, kind=kind)
+        except IntegrityError:
+            if attempt == 1 and not any(t.is_alive() for t in _threads):
+                # its thread is gone, so its end could not be saved
+                Job.objects.filter(status=Job.RUNNING).update(
+                    status=Job.FAILED, message=_NOT_SAVED, finished=timezone.now())
+    raise Busy()
 
 
 def _run(job_id: int, work: Callable[[Job], None]) -> None:
@@ -72,8 +85,11 @@ def _run(job_id: int, work: Callable[[Job], None]) -> None:
 
 
 def _print_traceback() -> None:
-    sys.stderr.write(clients.scrub(traceback.format_exc()))
-    sys.stderr.flush()
+    try:
+        sys.stderr.write(clients.scrub(traceback.format_exc()))
+        sys.stderr.flush()
+    except Exception:
+        pass  # no terminal to tell; saving the end of the job matters more
 
 
 def _finish(job_id: int, status: str, message: str) -> None:
@@ -100,7 +116,7 @@ def abort_leftovers() -> int:
         count = Job.objects.filter(status=Job.RUNNING).update(
             status=Job.ABORTED, finished=timezone.now(),
             message="Die Oberfläche wurde während des Vorgangs beendet.")
-        Run.objects.filter(status="laeuft").update(status=Job.ABORTED)
+        Run.objects.filter(status=Run.RUNNING).update(status=Run.ABORTED)
     return count
 
 

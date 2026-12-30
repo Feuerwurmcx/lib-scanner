@@ -5,8 +5,8 @@
   <thead><tr><th>Kontext</th><th>Namespace</th><th>Selektor</th><th>Entfernen</th></tr></thead>
   <tbody>{% for row in targets %}
     <tr>
-      <td>{% if contexts is None %}<input type="text" name="{{ row.context.html_name }}" value="{{ row.context.value|default_if_none:'' }}" aria-label="Kontext" placeholder="aktueller Kontext">{% else %}<select name="{{ row.context.html_name }}" aria-label="Kontext">
-        <option value="">aktueller Kontext</option>{% with chosen=row.context.value|default_if_none:'' %}{% for name in contexts %}
+      <td>{% if contexts is None %}<input type="text" name="{{ row.context.html_name }}" value="{{ row.context.value|default_if_none:'' }}" aria-label="Kontext" placeholder="Kontext">{% else %}<select name="{{ row.context.html_name }}" aria-label="Kontext">
+        <option value="">Kontext wählen</option>{% with chosen=row.context.value|default_if_none:'' %}{% for name in contexts %}
         <option value="{{ name }}"{% if name == chosen %} selected{% endif %}>{{ name }}</option>{% endfor %}{% if chosen and chosen not in contexts %}
         <option value="{{ chosen }}" selected>{{ chosen }}</option>{% endif %}{% endwith %}
       </select>{% endif %}</td>

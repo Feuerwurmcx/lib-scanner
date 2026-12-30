@@ -9,6 +9,7 @@ Tests that start one use ``job_db`` (a real, committing database; the file that
 Tests without jobs use ``django_db`` as usual.
 """
 import importlib.util
+import threading
 
 import pytest
 
@@ -26,11 +27,12 @@ def no_outside_world(request, monkeypatch):
     if importlib.util.find_spec("django") is None:
         return None
     from fakes import FakeCluster
-    from libscanner.ui import clients
+    from libscanner.ui import clients, services
     from libscanner.ui.cluster import ClusterReader
 
     fake = FakeCluster()
     monkeypatch.setattr(clients, "cluster_reader", lambda: ClusterReader("kubectl", fake))
+    services.forget_lists()  # products and contexts are kept for a while
     return fake
 
 
@@ -61,6 +63,17 @@ def job_db(transactional_db):
 
     yield
     jobs.wait_idle(10)
+
+
+@pytest.fixture
+def busy(job_db):
+    """A job that runs for as long as the test does (of a product of its own)."""
+    from libscanner.ui import jobs
+
+    release = threading.Event()
+    product = make_product(dojo_id=999, name="andere", chosen=False)
+    yield jobs.start(product, "lauf", lambda job: release.wait(30))
+    release.set()
 
 
 def make_product(url=DOJO_URL, dojo_id=1, name="app", chosen=True, **fields):

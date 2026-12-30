@@ -293,7 +293,8 @@ def _read(response, limit: int, deadline: float) -> bytes:
 
 
 def checked_base(base_url: str) -> str:
-    """``base_url`` without trailing slash; raises DojoError if it cannot be used."""
+    """``base_url`` with scheme and host in lower case and without trailing slash;
+    raises DojoError if it cannot be used."""
     try:
         url = urllib.parse.urlsplit(base_url)
         url.port  # raises for a port that is no number
@@ -308,7 +309,8 @@ def checked_base(base_url: str) -> str:
         raise DojoError(
             "Die DefectDojo-Adresse ist unbrauchbar. Erwartet wird etwas wie "
             "https://dojo.example, ohne Anmeldedaten und ohne „?“.")
-    return base_url.rstrip("/")
+    # urlsplit already lowers the scheme; the netloc holds no user name here
+    return urllib.parse.urlunsplit(url._replace(netloc=url.netloc.lower())).rstrip("/")
 
 
 def _checked_token(token: str) -> str:

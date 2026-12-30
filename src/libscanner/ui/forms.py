@@ -57,9 +57,11 @@ class TargetForm(forms.Form):
 
     def clean(self) -> dict:
         data = super().clean()
-        if (not self.errors and not data.get("namespace")
-                and (data.get("context") or data.get("selector"))):
-            raise forms.ValidationError("Namespace fehlt.")
+        if not self.errors and any(data.get(f) for f in ("context", "namespace", "selector")):
+            missing = [name for field, name in (("context", "Kontext"), ("namespace", "Namespace"))
+                       if not data.get(field)]
+            if missing:
+                raise forms.ValidationError(" ".join("%s fehlt." % name for name in missing))
         return data
 
 
@@ -70,7 +72,7 @@ class _TargetFormSet(forms.BaseFormSet):
             return
         for form in self.forms:
             data = form.cleaned_data
-            if self._should_delete_form(form) or not data.get("namespace"):
+            if self._should_delete_form(form) or not data.get("namespace"):  # empty row
                 continue
             target = Target(data["context"], data["namespace"], data["selector"])
             if target in self.targets:
