@@ -11,7 +11,7 @@ import subprocess
 from dataclasses import asdict, dataclass
 from typing import Callable, Collection, Dict, List, Optional, Set, Tuple
 
-from libscanner.kubectl import CollectError, Kubectl
+from libscanner.kubectl import CollectError, Kubectl, KubectlTimeout
 from libscanner.pod.rpmdb import RPM_DB_DIRS, RpmDbError, choose_db, parse_packages
 from libscanner.verdict import normalize_name
 
@@ -241,7 +241,7 @@ def _share_key(spec: dict, pod_user: Optional[int], image_id: Optional[str]) -> 
 
 class ClusterReader:
     """Reads the packages of containers with the same image and settings once,
-    also across targets."""
+    also across targets. For one check: what it remembers does not get old."""
 
     def __init__(self, kubectl: str, runner: Callable = subprocess.run) -> None:
         self.kubectl = kubectl
@@ -249,6 +249,8 @@ class ClusterReader:
         # share key -> result, each kind for itself and only if complete
         self._rpm = {}  # type: Dict[str, Dict[str, List[str]]]
         self._pypi = {}  # type: Dict[str, Tuple[Dict[str, List[str]], List[str]]]
+        # (kind, share key) -> why: equal containers would hang for as long again
+        self._timeouts = {}  # type: Dict[Tuple[str, str], str]
 
     def _kubectl(self, context: str) -> Kubectl:
         return Kubectl([self.kubectl], context, self.runner)
@@ -261,14 +263,20 @@ class ClusterReader:
         lines = out.decode("utf-8", errors="replace").splitlines()
         return [ln.strip() for ln in lines if ln.strip()]
 
-    def read_target(self, target: Target, ignored: Collection[str]) -> List[PackageSet]:
+    def read_target(self, target: Target, ignored: Collection[str],
+                    progress: Optional[Callable[[int, int, str], None]] = None
+                    ) -> List[PackageSet]:
         """One PackageSet per container of the target whose name is not ignored.
 
-        Raises CollectError if the pods cannot be listed.
+        ``progress(number, total, pod name)`` is called before each pod. Raises
+        CollectError if the pods cannot be listed.
         """
         kc = self._kubectl(target.context)
         result = []
-        for pod in self._pods(kc, target):
+        pods = self._pods(kc, target)
+        for number, pod in enumerate(pods, 1):
+            if progress:
+                progress(number, len(pods), pod["metadata"]["name"])
             result.extend(self._read_pod(kc, target.namespace, pod, ignored))
         return result
 
@@ -326,6 +334,8 @@ class ClusterReader:
         result = PackageSet(label, None, None, {}, [])
         if key in self._rpm:
             result.rpm = _copy(self._rpm[key])
+        elif ("rpm", key) in self._timeouts:
+            result.problems["rpm"] = self._timeouts["rpm", key]
         else:
             try:
                 result.rpm = _read_rpm(kc, prefix)
@@ -336,9 +346,12 @@ class ClusterReader:
                     "Die rpm-Datenbank im Container ist nicht lesbar (%s)." % exc)
             except CollectError as exc:
                 result.problems["rpm"] = str(exc)
+                self._remember_timeout("rpm", key, exc)
         if key in self._pypi:
             packages, unreadable = self._pypi[key]
             result.pypi, result.unreadable = _copy(packages), list(unreadable)
+        elif ("pypi", key) in self._timeouts:
+            result.problems["pypi"] = self._timeouts["pypi", key]
         else:
             try:
                 result.pypi, result.unreadable = _read_pypi(kc, prefix)
@@ -346,4 +359,9 @@ class ClusterReader:
                     self._pypi[key] = (_copy(result.pypi), list(result.unreadable))
             except CollectError as exc:
                 result.problems["pypi"] = str(exc)
+                self._remember_timeout("pypi", key, exc)
         return result
+
+    def _remember_timeout(self, kind: str, key: Optional[str], error: CollectError) -> None:
+        if key and isinstance(error, KubectlTimeout):
+            self._timeouts[kind, key] = str(error)

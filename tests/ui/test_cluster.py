@@ -216,6 +216,66 @@ def test_timeout_is_not_checkable():
     assert "Zeitüberschreitung" in result.problems["pypi"]
 
 
+class Hanging:
+    """A cluster in which ``program`` gets no answer in the pods ``pods``."""
+
+    def __init__(self, cluster, program, *pods):
+        self.cluster, self.program, self.pods, self.waited = cluster, program, pods, []
+
+    def __call__(self, argv, **kwargs):
+        if self.program in argv and any(p in argv for p in self.pods):
+            self.waited.append(argv[argv.index("-n") + 2])
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return self.cluster(argv, **kwargs)
+
+
+@pytest.mark.parametrize("program,kind,other,rest", [("find", "pypi", "rpm", RPM),
+                                                     ("cat", "rpm", "pypi", PYPI)])
+def test_equal_containers_wait_for_a_timeout_only_once(program, kind, other, rest):
+    names = ["web-%d" % n for n in range(1, 11)]
+    pods = [FakePod(n) for n in names] + [FakePod("job-1", namespace="NAMESPACE-2")]
+    runner = Hanging(FakeCluster(pods), program, *names, "job-1")
+    reader = ClusterReader("kubectl", runner=runner)
+    result = reader.read_target(TARGET, ())
+    result += reader.read_target(Target("kontext", "NAMESPACE-2"), ())
+
+    assert runner.waited == ["web-1"] and len(result) == 11
+    reason = result[0].problems[kind]
+    assert "Zeitüberschreitung (600 s)" in reason and "web-1" in reason
+    for one in result:
+        assert getattr(one, kind) is None and one.problems == {kind: reason}
+        assert getattr(one, other) == rest
+
+
+@pytest.mark.parametrize("change", [dict(digest="sha256:bbb"), dict(command=["python3"])])
+def test_a_timeout_does_not_count_for_other_containers(change):
+    cluster = FakeCluster([FakePod("web-1"), FakePod("web-2", [FakeContainer(**change)])])
+    first, second = ClusterReader("kubectl", Hanging(cluster, "find", "web-1")).read_target(
+        TARGET, ())
+    assert first.pypi is None and second.pypi == PYPI
+
+
+def test_a_timeout_without_a_digest_is_not_remembered():
+    pods = [FakePod(n, [FakeContainer(digest="")]) for n in ("web-1", "web-2")]
+    runner = Hanging(FakeCluster(pods), "find", "web-1", "web-2")
+    ClusterReader("kubectl", runner=runner).read_target(TARGET, ())
+    assert runner.waited == ["web-1", "web-2"]
+
+
+def test_the_next_check_tries_again_after_a_timeout():
+    cluster = FakeCluster([FakePod("web-1")])
+    (first,) = ClusterReader("kubectl", Hanging(cluster, "find", "web-1")).read_target(TARGET, ())
+    assert first.pypi is None and read(cluster)[0].pypi == PYPI
+
+
+def test_what_was_read_before_a_timeout_stays_read():
+    """The timeout is of another container; a complete list is not taken back."""
+    pods = [FakePod("web-1"), FakePod("web-2", [FakeContainer(command=["x"])]), FakePod("web-3")]
+    first, second, third = ClusterReader(
+        "kubectl", Hanging(FakeCluster(pods), "find", "web-2", "web-3")).read_target(TARGET, ())
+    assert (first.pypi, second.pypi, third.pypi) == (PYPI, None, PYPI)
+
+
 @pytest.mark.parametrize("code", [126, 127])
 def test_ls_exit_code_of_the_shell_is_not_a_missing_directory(code):
     error = (code, "ls: cannot access '/x': No such file or directory")

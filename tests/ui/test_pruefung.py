@@ -28,7 +28,7 @@ def _check(product, *environments):
 
 
 def _sets(environment):
-    return services.latest_sets(environment)[0]
+    return services.environment_state(environment).sets
 
 
 @pytest.mark.django_db
@@ -39,8 +39,9 @@ def test_all_targets_of_an_environment_are_in_one_check(cluster):
     _check(product, environment)
 
     assert EnvCheck.objects.count() == 1
-    sets, checked = services.latest_sets(environment)
-    assert checked and [s.label for s in sets] == ["NAMESPACE/web-1/django",
+    state = services.environment_state(environment)
+    sets = state.sets
+    assert state.checked and [s.label for s in sets] == ["NAMESPACE/web-1/django",
                                                    "zweiter/web-1/django"]
     assert evaluate("rpm", "python313", "3.13.16", sets).state == "neuer"
 
@@ -104,8 +105,8 @@ def test_a_failing_target_voids_its_environment_only(cluster, monkeypatch):
     check = broken.checks.get()
     assert check.sets is None
     assert "kaputt" in check.error and "Forbidden <***>" in check.error
-    sets, checked = services.latest_sets(broken)
-    assert sets is None and checked == check.created
+    state = services.environment_state(broken)
+    assert state.sets is None and state.checked == check.created
     assert _sets(fine)
 
 
@@ -118,7 +119,7 @@ def test_an_unexpected_error_is_recorded_not_an_old_check_kept(cluster, monkeypa
 
     from libscanner.ui.cluster import ClusterReader
 
-    def broken(self, target, ignored):
+    def broken(self, target, ignored, progress):
         raise KeyError("name")
 
     monkeypatch.setattr(ClusterReader, "read_target", broken)
@@ -149,7 +150,8 @@ def test_changed_target_voids_the_check(cluster, client):
     _check(product, environment)
     environment.targets.update(namespace="anders")
 
-    assert services.latest_sets(environment) == (None, None)
+    state = services.environment_state(environment)
+    assert (state.sets, state.checked) == (None, None)
     assert "noch nicht geprüft" in client.get("/findings/").content.decode()
 
 
@@ -161,15 +163,16 @@ def test_settings_changed_during_the_check_void_it(cluster, monkeypatch):
     from libscanner.ui.cluster import ClusterReader
     real = ClusterReader.read_target
 
-    def changing(self, target, ignored):
+    def changing(self, target, ignored, progress):
         environment.targets.update(namespace="anders")
-        return real(self, target, ignored)
+        return real(self, target, ignored, progress)
 
     monkeypatch.setattr(ClusterReader, "read_target", changing)
     _check(product, environment)
 
     assert EnvCheck.objects.count() == 1
-    assert services.latest_sets(environment) == (None, None)
+    state = services.environment_state(environment)
+    assert (state.sets, state.checked) == (None, None)
 
 
 def test_a_check_started_by_hand_runs_as_a_job(job_db, client, cluster):
@@ -181,6 +184,21 @@ def test_a_check_started_by_hand_runs_as_a_job(job_db, client, cluster):
 
     assert (response.status_code, response["Location"]) == (302, "/findings/?urteil=geladen")
     assert Job.objects.get().status == Job.DONE and _sets(environment)
+
+
+@pytest.mark.django_db
+def test_the_progress_names_the_pod_that_is_read(cluster, monkeypatch):
+    product = make_product()
+    cluster.pods = [FakePod("web-1"), FakePod("web-2"), FakePod("job-1", namespace="zweiter")]
+    seen = []
+    monkeypatch.setattr(jobs, "report_progress", lambda job, text: seen.append(text))
+    _check(product, _env(product), _env(product, "prod", ("zweiter",)))
+
+    assert seen == ["Prüfe Umgebung 1 von 2: dev",
+                    "Prüfe Umgebung 1 von 2: dev, Pod 1 von 2: web-1",
+                    "Prüfe Umgebung 1 von 2: dev, Pod 2 von 2: web-2",
+                    "Prüfe Umgebung 2 von 2: prod",
+                    "Prüfe Umgebung 2 von 2: prod, Pod 1 von 1: job-1"]
 
 
 def test_a_busy_job_refuses_the_check(busy, client, cluster):
@@ -439,9 +457,9 @@ def test_the_age_of_a_check_counts_from_before_the_pods_are_listed(cluster, monk
     real = ClusterReader.read_target
     listed = []
 
-    def slow(self, target, ignored):
+    def slow(self, target, ignored, progress):
         listed.append(timezone.now())
-        return real(self, target, ignored)
+        return real(self, target, ignored, progress)
 
     monkeypatch.setattr(ClusterReader, "read_target", slow)
     _check(product, environment)

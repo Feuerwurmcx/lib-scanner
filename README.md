@@ -261,7 +261,8 @@ lib-scanner ui
 
 Die Oberfläche braucht Python ab 3.10; `collect` und `report` laufen weiter ab
 3.8 und ohne Zusatzpakete. Sie läuft auf `http://127.0.0.1:8642/` und öffnet den
-Browser. Strg+C beendet sie.
+Browser. Strg+C beendet sie sicher, auch während einer Prüfung: Die liest nur,
+und der Vorgang steht beim nächsten Start auf „abgebrochen“.
 
 - **Token:** nur aus `DEFECTDOJO_TOKEN`, nie in Datenbank, Seite oder Log. Er
   braucht in DefectDojo Leserecht **und Schreibrecht** für die Findings des
@@ -331,9 +332,13 @@ Kommentar gehen an DefectDojo; verknüpfte Jira-Tickets können sich mitändern.
 - Es trägt kein Tag einer Umgebung.
 
 Eine Prüfung, die älter als 60 Minuten ist, wird vor dem Schließen wiederholt.
+Ergibt die Prüfung dann etwas anderes, als die Seite gezeigt hat, wird das
+Finding übersprungen, damit kein überholter Kommentar in DefectDojo landet.
 Laufende Workloads sind alles, was die Prüfung sieht: CronJobs zwischen zwei
-Läufen oder auf null skalierte Deployments fehlen. „Neuer“ heißt auch nicht,
-dass die Lücke behoben ist.
+Läufen oder auf null skalierte Deployments fehlen. Fertige Init-Container werden
+nicht gelesen: Steckt die alte Version noch in einem davon, läuft sie beim
+nächsten Start des Pods wieder. „Neuer“ heißt auch nicht, dass die Lücke behoben
+ist.
 
 **Beim ersten echten Schließen nur genau ein Finding anhaken** und danach in
 DefectDojo nachsehen: Ist es inaktiv, mit dem richtigen Status und mit Ihrem

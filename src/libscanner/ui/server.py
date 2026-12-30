@@ -3,10 +3,10 @@ import os
 import sys
 
 from django.contrib.staticfiles.handlers import StaticFilesHandler
-from django.core.exceptions import DisallowedHost
+from django.core.exceptions import DisallowedHost, SuspiciousFileOperation
 from django.core.servers.basehttp import ThreadedWSGIServer, WSGIRequestHandler
 from django.core.wsgi import get_wsgi_application
-from django.http import HttpResponseBadRequest
+from django.http import HttpResponseBadRequest, HttpResponseNotFound
 
 from libscanner.ui.middleware import CONTENT_SECURITY_POLICY
 
@@ -20,7 +20,10 @@ class _StaticFiles(StaticFilesHandler):
         except DisallowedHost:
             response = HttpResponseBadRequest()
         else:
-            response = super().get_response(request)
+            try:
+                response = super().get_response(request)
+            except SuspiciousFileOperation:  # a path that leads out of the directory
+                response = HttpResponseNotFound()
         response["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
         response["X-Content-Type-Options"] = "nosniff"
         return response

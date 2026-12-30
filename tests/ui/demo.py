@@ -16,6 +16,11 @@ import tempfile
 from datetime import timedelta
 from pathlib import Path
 
+if __name__ == "__main__":
+    # The imports below take a moment. Until main() has something to clean up,
+    # Ctrl+C just ends the program, without a traceback.
+    signal.signal(signal.SIGINT, lambda signum, frame: sys.exit(0))
+
 _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(_HERE.parents[1] / "src"), str(_HERE.parent), str(_HERE)]
 
@@ -155,7 +160,10 @@ class _Seed:
 
     def close(self, report, reason, comment, *ids, ignored=False):
         self.dojo.close_ignored = ignored
-        self._done(self.services.start_closing(report, [str(i) for i in ids], reason, comment))
+        shown = {f.id: f.shown for row in self.services.findings_of(report).rows
+                 for f in row.findings}
+        self._done(self.services.start_closing(report, [str(i) for i in ids], reason, comment,
+                                               shown))
         self.dojo.close_ignored = False
 
     def reactivate(self, finding_id):
@@ -301,6 +309,10 @@ def _interrupt(signum, frame):
 
 def _clean_up(data_dir):
     """Remove the temporary directory, after the jobs that may still write into it."""
+    try:
+        _say("Räume auf …")  # a job can take a while to end
+    except OSError:
+        pass  # the terminal is gone; the directory must go all the same
     jobs = sys.modules.get("libscanner.ui.jobs")  # None: none can have been started
     if jobs:
         try:
@@ -333,13 +345,14 @@ def main(argv=None):
         return 1
     if args.port and not _port_is_free(args.port):
         return 1
-    for number in SIGNALS:
-        signal.signal(number, _interrupt)  # all of them remove the temporary directory
     os.umask(0o077)
     delay = os.environ.get("LIB_SCANNER_DEMO_DELAY", "1.5")
     os.environ["LIB_SCANNER_DEMO_DELAY"] = "0"
-    data_dir = tempfile.mkdtemp(prefix="lib-scanner-demo-")
+    data_dir = ""
     try:
+        for number in SIGNALS:
+            signal.signal(number, _interrupt)  # all of them remove the temporary directory
+        data_dir = tempfile.mkdtemp(prefix="lib-scanner-demo-")
         token = "beispiel-" + secrets.token_hex(12)
         kubectl = _isolate(data_dir, token)
         many = _many_findings() if args.viele else []
@@ -368,7 +381,8 @@ def main(argv=None):
         return 0
     finally:
         _ignore_signals()
-        _clean_up(data_dir)
+        if data_dir:
+            _clean_up(data_dir)
 
 
 if __name__ == "__main__":

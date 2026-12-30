@@ -7,7 +7,7 @@ import pytest
 from django.db import IntegrityError, connection, transaction
 from django.test import Client
 
-from conftest import DOJO_URL, make_product
+from conftest import DOJO_URL, TOKEN, make_product
 from fake_dojo import fake_finding
 from libscanner.ui import clients, jobs, services, views
 from libscanner.ui.cluster import Target
@@ -159,6 +159,44 @@ def test_a_new_address_drops_the_chosen_product_but_keeps_its_settings(client, d
     client.post(PAGE + "adresse/", {"dojo_url": "https://other.example"})
     assert _config().product is None
     assert Environment.objects.get().product == product
+
+
+def _address_notice(client):
+    found = re.search(r'<p [^>]*id="other-address">(.*?)</p>', _page(client), re.S)
+    return html.unescape(re.sub(r"<[^>]*>", "", found.group(1))) if found else ""
+
+
+def test_products_under_another_address_are_named(client, db):
+    make_product(url="http://dojo.example")
+    make_product(url="http://dojo.example", dojo_id=2, name="zweite", chosen=False)
+    make_product(url="http://alt.example/<b>", chosen=False)
+    client.post(PAGE + "adresse/", {"dojo_url": "https://dojo.example"})
+
+    notice = _address_notice(client)
+    assert notice.count("http://dojo.example") == 1 and "http://alt.example/<b>" in notice
+    assert "http://alt.example/<b>" not in _page(client)
+    for text in ("Umgebungen, Läufe und Verlauf", "nicht übernommen",
+                 "wieder da, sobald du die alte Adresse", "„Ergebnis unbekannt“"):
+        assert text in notice
+    assert Product.objects.filter(dojo_url="https://dojo.example").count() == 0  # nothing moved
+
+
+def test_without_products_under_another_address_nothing_is_said(client, db):
+    assert not _address_notice(client)
+    make_product()
+    assert not _address_notice(client)
+
+
+def test_going_back_to_the_old_address_finds_the_product_again(client, job_db, dojo):
+    product = _chosen(dojo)
+    _make_env(product)
+    client.post(PAGE + "adresse/", {"dojo_url": "https://other.example"})
+    assert dojo.url in _address_notice(client)
+    client.post(PAGE + "adresse/", {"dojo_url": dojo.url})
+    client.post(PAGE + "produkt/", {"adresse": dojo.url, "dojo_id": "1"})
+    jobs.wait_idle(10)
+
+    assert _config().product == product and not _address_notice(client)
 
 
 # --- products --------------------------------------------------------------------
@@ -375,6 +413,49 @@ def test_dangerous_values_are_refused_and_shown_again(client, db, field, value, 
     assert re.search(r"%s (darf nicht mit|enthält Steuerzeichen)" % label, page)
     assert 'value="%s"' % html.escape(value) in page
     assert not Environment.objects.exists()
+
+
+TOKEN_REFUSED = "Das Feld enthält den Wert von DEFECTDOJO_TOKEN. Er wurde deshalb verworfen."
+
+
+@pytest.mark.parametrize("field", ["neu-tag", "neu-ignored", "neu-ziel-0-context",
+                                   "neu-ziel-0-namespace", "neu-ziel-0-selector"])
+@pytest.mark.parametrize("value", [TOKEN, " x%sx " % TOKEN])
+def test_the_token_is_refused_in_an_environment(client, db, token, field, value):
+    data = _env_data(make_product(), [("kontext", "NAMESPACE", "")], tag="dev")
+    data[field] = value
+    response = client.post(PAGE + "umgebung/", data)
+    page = response.content.decode()
+
+    assert response.status_code == 200 and TOKEN_REFUSED in page
+    assert TOKEN not in page and not Environment.objects.exists()
+    if field != "neu-ziel-0-namespace":
+        assert 'value="NAMESPACE"' in page  # the other fields stay
+
+
+def test_the_token_is_refused_when_an_environment_is_changed(client, db, token):
+    environment = _make_env(make_product())
+    action, data, prefix = _rendered_form(client, environment)
+    data[prefix + "0-namespace"] = TOKEN
+    page = client.post(action, data).content.decode()
+
+    assert TOKEN_REFUSED in page and TOKEN not in page
+    assert _targets(environment) == [("kontext", "NAMESPACE", "")]
+
+
+@pytest.mark.parametrize("value", [TOKEN, "https://%s.example" % TOKEN,
+                                   "https://dojo.example/?a=" + TOKEN])
+def test_the_token_is_refused_as_an_address(client, db, token, value):
+    page = client.post(PAGE + "adresse/", {"dojo_url": value}).content.decode()
+
+    assert TOKEN_REFUSED in page and TOKEN not in page and _config().dojo_url == ""
+
+
+def test_the_token_is_refused_as_a_tag(client, db, token):
+    product = make_product()
+    page = client.post(PAGE + "tag/", {"product": product.pk, "tag": TOKEN}).content.decode()
+
+    assert TOKEN_REFUSED in page and TOKEN not in page and not PlainTag.objects.exists()
 
 
 @pytest.mark.parametrize("targets,delete,message", [

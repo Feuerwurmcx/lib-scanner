@@ -1,4 +1,7 @@
+import re
+
 import pytest
+from django.test import Client
 
 PAGES = [("/laeufe/", "Läufe"), ("/findings/", "Findings"), ("/verlauf/", "Verlauf"),
          ("/einstellungen/", "Einstellungen")]
@@ -40,6 +43,19 @@ def test_security_headers(client):
 def test_error_responses_carry_the_policy_too(client):
     assert client.get("/gibt-es-nicht/")["Content-Security-Policy"] == CSP
     assert client.get("/laeufe/", HTTP_HOST="angreifer.example")["Content-Security-Policy"] == CSP
+
+
+def test_the_csrf_cookie_has_a_name_of_its_own():
+    """Cookies are shared between the ports of a host: another Django app replaces "csrftoken"."""
+    client = Client(enforce_csrf_checks=True)
+    response = client.get("/einstellungen/")
+    assert list(response.cookies) == ["lib_scanner_csrftoken"]
+
+    client.cookies["csrftoken"] = "x" * 32  # of the other app
+    token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', response.content.decode())
+    response = client.post("/einstellungen/adresse/", {
+        "dojo_url": "https://dojo.example", "csrfmiddlewaretoken": token.group(1)})
+    assert response.status_code == 302
 
 
 def test_tests_never_use_the_real_data_directory(settings):

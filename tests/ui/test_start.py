@@ -257,6 +257,11 @@ def test_server_serves_locally_and_stops_on_ctrl_c(tmp_path):
         assert headers["X-Content-Type-Options"] == "nosniff"
         assert _get(base + "/static/ui/ui.css", host="angreifer.example")[0] == 400
         assert _get(base + "/laeufe/", host="angreifer.example")[0] == 400
+        for path in ("../secret.key", "%2e%2e/secret.key", "ui/../../secret.key", "//etc/hosts",
+                     "ui/%00", "gibt-es-nicht.css"):
+            status, headers, body = _get(base + "/static/" + path)
+            assert status == 404, path
+            assert headers["Content-Security-Policy"] == CONTENT_SECURITY_POLICY
         proc.send_signal(signal.SIGINT)
         out, err = proc.communicate(timeout=30)
     finally:

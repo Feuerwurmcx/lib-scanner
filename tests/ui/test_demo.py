@@ -55,27 +55,34 @@ class Demo:
         self.pages = []
         self.token = ""
 
-    def wait_for_address(self):
+    def wait_for_address(self, seconds=90):
         lines = queue.Queue()
 
         def read():
             for line in self.process.stdout:
+                self.output.append(line)
                 lines.put(line)
             lines.put(None)
 
-        threading.Thread(target=read, daemon=True).start()
-        deadline = time.monotonic() + 90
+        self.reader = threading.Thread(target=read, daemon=True)
+        self.reader.start()
+        deadline = time.monotonic() + seconds
         while True:
-            line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            try:
+                line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                raise self._failed("the demo named no address within %d s" % seconds) from None
             if line is None:
-                self.errors.seek(0)
-                raise AssertionError("the demo ended:\n%s%s" % ("".join(self.output),
-                                                                self.errors.read()))
-            self.output.append(line)
+                raise self._failed("the demo ended")
             found = re.search(r"läuft auf (http://127\.0\.0\.1:\d+)/", line)
             if found:
                 self.url = found.group(1)
                 return self
+
+    def _failed(self, what):
+        # opened again: seeking in self.errors would move the place the process writes to
+        with open(self.errors.name) as errors:
+            return AssertionError("%s:\n%s%s" % (what, "".join(self.output), errors.read()))
 
     def get(self, path):
         with self.opener.open(self.url + path, timeout=30) as response:
@@ -109,6 +116,8 @@ class Demo:
         assert len(data) == 1, "one temporary directory: %s" % data
         self.process.send_signal(signal.SIGINT)
         assert self.process.wait(20) == 0
+        self.reader.join(10)
+        assert "".join(self.output).count("Räume auf …") == 1
         assert not list(self.tmp.iterdir())
         assert not list(self.home.iterdir()), "nothing below the home directory"
         assert not self.marker.exists(), "the kubectl of the PATH was run"
@@ -197,7 +206,8 @@ def test_demo_flow(start):
     assert comment.startswith("python313: Finding nennt 3.13.16")
     demo.post("/findings/schliessen/?bericht=%s" % report, {
         "product": product, "bericht": report, "grund": "Behoben", "kommentar": comment,
-        "finding": [box["value"] for box in python.values()]})
+        "finding": [box["value"] for box in python.values()],
+        **dict(re.findall(r'name="(stand-[^"]*)" value="([^"]*)"', page))})
 
     page = demo.get("/verlauf/")
     assert page.count("✓ geschlossen") == 2 and "python313" in page
@@ -321,18 +331,86 @@ def test_the_first_signal_makes_the_later_ones_count_for_nothing():
             signal.signal(number, handler)
 
 
-def test_the_cleanup_waits_for_what_a_job_still_writes(tmp_path, monkeypatch):
+def _clean_up(tmp_path, monkeypatch, idle):
+    """Runs the cleanup; the steps it took, in their order."""
     data = tmp_path / "data"
     data.mkdir()
+    steps = []
+    remove = demo_module.shutil.rmtree
 
     class Jobs:
         @staticmethod
         def wait_idle(timeout):
-            (data / "laeufe").mkdir(parents=True)  # as a run that ends late
-            (data / "laeufe" / "pod.json").write_text("{}")
+            steps.append("wait")
+            idle(data)
+
+    def rmtree(path, **kwargs):
+        steps.append("remove")
+        remove(path, **kwargs)
 
     monkeypatch.setitem(sys.modules, "libscanner.ui.jobs", Jobs)
-
+    monkeypatch.setattr(demo_module.shutil, "rmtree", rmtree)
     demo_module._clean_up(str(data))
-
     assert not data.exists()
+    return steps
+
+
+def test_the_cleanup_waits_for_what_a_job_still_writes(tmp_path, monkeypatch, capsys):
+    def write(data):
+        assert "Räume auf …" in capsys.readouterr().out  # said before the wait
+        (data / "laeufe").mkdir()  # as a run that ends late
+        (data / "laeufe" / "pod.json").write_text("{}")
+
+    assert _clean_up(tmp_path, monkeypatch, write) == ["wait", "remove"]
+
+
+def test_a_job_that_does_not_end_does_not_keep_the_directory(tmp_path, monkeypatch):
+    def hang(data):
+        raise TimeoutError
+
+    assert _clean_up(tmp_path, monkeypatch, hang) == ["wait", "remove"]
+
+
+def test_the_cleanup_also_works_without_a_terminal(tmp_path, monkeypatch):
+    """SIGHUP: the window is gone, and with it the place to write to."""
+    class Gone:
+        def write(self, text):
+            raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(sys, "stdout", Gone())
+    assert _clean_up(tmp_path, monkeypatch, lambda data: None) == ["wait", "remove"]
+
+
+@pytest.fixture
+def slow(tmp_path):
+    """``slow("django")``: a demo that hangs in the import of that module."""
+    demos = []
+
+    def make(module):
+        shadow = tmp_path / "slow"
+        shadow.mkdir()
+        (shadow / (module + ".py")).write_text(
+            "import time\nprint('importing', flush=True)\ntime.sleep(60)\n")
+        demos.append(Demo(tmp_path, PYTHONPATH=str(shadow)))
+        return demos[-1]
+
+    yield make
+    for demo in demos:
+        demo.kill()
+
+
+# json: before main() has begun; django: in main(), before there is anything to remove
+@pytest.mark.parametrize("module", ["json", "django"])
+def test_ctrl_c_right_after_the_start_gives_no_traceback(slow, module):
+    demo = slow(module)
+    assert demo.process.stdout.readline() == "importing\n"
+    demo.process.send_signal(signal.SIGINT)
+
+    assert demo.process.wait(20) == 0
+    assert Path(demo.errors.name).read_text() == ""
+    assert not list(demo.tmp.iterdir())
+
+
+def test_a_demo_that_names_no_address_is_reported_with_its_output(slow):
+    with pytest.raises(AssertionError, match="named no address within 2 s:\nimporting"):
+        slow("django").wait_for_address(2)

@@ -12,7 +12,7 @@ from django.views.decorators.http import require_GET, require_POST, require_safe
 from libscanner.kubectl import CollectError
 from libscanner.verdict import SEVERITIES, VERDICTS
 from libscanner.ui import clients, jobs, services
-from libscanner.ui.dojo import DojoError
+from libscanner.ui.dojo import REASONS, DojoError
 from libscanner.ui.forms import (AddressForm, CloseForm, EnvironmentForm, PlainTagForm,
                                    ReportForm, RunForm, TargetFormSet)
 from libscanner.ui.models import (ClusterTarget, Config, Environment, Job, PlainTag, Product,
@@ -28,6 +28,7 @@ _SWITCHED_CLOSE = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts gesc
 _SWITCHED_HISTORY = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts abgefragt."
 _NO_REPORT = ("Diesen Bericht gibt es für das gewählte Produkt nicht. Es wurde nichts "
               "geschlossen.")
+_NEW_CHECK = "Die Prüfung ergibt inzwischen etwas anderes als auf der Seite davor. "
 _VERDICT_NAMES = {"nicht_im_image": "Nicht im Image", "nie_angefasst": "Nie angefasst",
                   "geladen": "Geladen", "nicht_zuordenbar": "Nicht zuordenbar",
                   "nur_gelesen": "Nur gelesen"}
@@ -45,6 +46,8 @@ _VERDICT_HINTS = {
 _CHECK_GAPS = (
     "Workloads, die gerade nicht laufen (CronJobs), sieht die Prüfung nicht. Das gilt auch "
     "für Workloads, die auf null skaliert sind.",
+    "Fertige Init-Container werden nicht gelesen: Steckt die alte Version noch in einem davon, "
+    "läuft sie beim nächsten Start des Pods wieder.",
     "Container mit gleichem Image und gleichen Einstellungen werden nur einmal gelesen. "
     "Pakete, die erst beim Start eines Containers installiert werden oder auf einem Volume "
     "liegen, können dabei fehlen.",
@@ -263,11 +266,33 @@ def _findings_page(request, error="", switched=False, form=None, report=None):
         # columns of the table: tick, package, severity, version, one per environment
         detail_span=1 + len(data.environments), columns=4 + len(data.environments))
     if form:
-        comment = form.data.get("kommentar", "")
-        context.update(ticked=form.data.getlist("finding"), reason=form.data.get("grund"),
-                       # the token must not be on any page
-                       comment="" if clients.contains_token(comment) else comment)
+        ticked = form.data.getlist("finding")
+        comment, note = _kept_comment(form, [f for row in rows for f in row.findings
+                                             if f.id in ticked and not f.sent])
+        context.update(ticked=ticked, reason=form.data.get("grund"), comment=comment,
+                       error=" ".join(filter(None, (error, note))))
     return render(request, "ui/findings.html", context)
+
+
+def _kept_comment(form, ticked):
+    """``(comment, what to say about it)`` for the page of a refused CloseForm.
+
+    The page carries what the checks say now. A comment written for another
+    result must not be sent with that, so the current suggestion replaces it.
+    """
+    comment = form.data.get("kommentar", "")
+    if clients.contains_token(comment):  # the token must not be on any page
+        comment = ""
+    if form.data.get("grund") in REASONS[1:] or all(form.shown(f.id) == f.shown for f in ticked):
+        return comment, ""
+    # as ui.js joins them
+    current = "\n".join(dict.fromkeys(f.suggestion for f in ticked if f.suggestion))
+    note = _NEW_CHECK + ("Im Kommentar steht jetzt der aktuelle Vorschlag." if current else
+                         "Einen Vorschlag für den Kommentar gibt es dafür nicht.")
+    before = comment.replace("\r\n", "\n").strip()
+    if before and before != current:
+        note += " Vorher stand dort: „%s“" % before
+    return current, note
 
 
 def _back_to_findings(request):
@@ -309,7 +334,8 @@ def close(request):
         return _findings_page(request, error=" ".join(errors), form=form, report=report)
     data = form.cleaned_data
     try:
-        services.start_closing(report, data["finding"], data["grund"], data["kommentar"])
+        services.start_closing(report, data["finding"], data["grund"], data["kommentar"],
+                               {i: form.shown(i) for i in data["finding"]})
     except jobs.Busy:
         return _findings_page(request, error=_BUSY, form=form, report=report)
     return _back_to_findings(request)
@@ -421,6 +447,9 @@ def _settings_page(request, address_form=None, new=None, changed=None, signature
         "poll": request.method != "POST",
     }
     if config.dojo_url:
+        context["other_addresses"] = list(
+            Product.objects.exclude(dojo_url=config.dojo_url).order_by("dojo_url")
+            .values_list("dojo_url", flat=True).distinct())
         products, reason = _products(config.dojo_url, fresh)
         context["products"] = products
         context["product_error"] = product_error or reason

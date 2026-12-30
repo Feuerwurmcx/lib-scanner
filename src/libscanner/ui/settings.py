@@ -29,6 +29,9 @@ MIDDLEWARE = [
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 X_FRAME_OPTIONS = "DENY"
+# Browsers share cookies between the ports of a host: with the default name another
+# local Django app would replace ours, and every form would be refused.
+CSRF_COOKIE_NAME = "lib_scanner_csrftoken"
 ROOT_URLCONF = "libscanner.ui.urls"
 TEMPLATES = [{
     "BACKEND": "django.template.backends.django.DjangoTemplates",
@@ -37,8 +40,9 @@ TEMPLATES = [{
 }]
 STATIC_URL = "/static/"
 
-# a form carries one field per ticked finding; the default of 1000 can be too few
-DATA_UPLOAD_MAX_NUMBER_FIELDS = 20000
+# a form carries a field per finding on the page and one more per ticked one; the
+# default of 1000 can be too few
+DATA_UPLOAD_MAX_NUMBER_FIELDS = 40000
 
 DATABASES = {"default": {
     "ENGINE": "django.db.backends.sqlite3",

@@ -245,6 +245,8 @@ def test_coverage_warning_and_gaps_are_on_the_page(client):
     for text in ("Testabdeckung 50 %", "Schwelle von 80 %", "Eine bekannte Lücke.",
                  "Workloads, die gerade nicht laufen (CronJobs), sieht die Prüfung nicht.",
                  "auf null skaliert", "erst beim Start eines Containers",
+                 "Fertige Init-Container werden nicht gelesen: Steckt die alte Version noch in "
+                 "einem davon, läuft sie beim nächsten Start des Pods wieder.",
                  "Neuer heißt nicht, dass die Lücke behoben ist: Betrifft das CVE auch die "
                  "neue Version, meldet der Scanner dafür ein eigenes Finding."):
         assert text in page
@@ -356,7 +358,7 @@ def test_package_rows(client):
     _check(_env(product, "dev"), rpm={"python313": ["3.13.18-1.1"]})
     report = _report(product, [_finding(1), _finding(2)])
 
-    row, = services.package_rows(report)
+    row, = services.findings_of(report).rows
     assert (row.kind, row.name, row.version, row.verdict) == (
         "rpm", "python313", "3.13.16", "nicht_im_image")
     assert [f.id for f in row.findings] == ["1", "2"]

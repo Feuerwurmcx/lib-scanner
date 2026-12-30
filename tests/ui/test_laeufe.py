@@ -221,6 +221,28 @@ def test_selector_and_container_are_checked(db, client, field, value):
     assert 'class="error"' in page and not Job.objects.exists()
 
 
+TOKEN_REFUSED = "Das Feld enthält den Wert von DEFECTDOJO_TOKEN. Er wurde deshalb verworfen."
+
+
+@pytest.mark.parametrize("field", ["selector", "container"])
+def test_the_token_is_refused_in_a_run(db, client, token, field):
+    _, target = _setup()
+    data = {"target": target.pk, "selector": "app=web", "container": "app", field: token}
+    page = client.post(NEW, data).content.decode()
+
+    assert TOKEN_REFUSED in page and token not in page and not Run.objects.exists()
+
+
+@pytest.mark.parametrize("field", ["tag", "coverage", "image_digest"])
+def test_the_token_is_refused_in_a_report(db, client, token, field):
+    product, _ = _setup()
+    run = Run.objects.create(product=product, environment_tag="dev", status=Run.VALID)
+    data = {"run": run.pk, "tag": "dev", "coverage": "85", "image_digest": "", field: token}
+    page = client.post(REPORT, data).content.decode()
+
+    assert TOKEN_REFUSED in page and token not in page and not Job.objects.exists()
+
+
 def test_a_target_of_another_product_is_refused(db, client):
     _setup()
     foreign = _environment(make_product(dojo_id=2, name="zweite", chosen=False))[0]

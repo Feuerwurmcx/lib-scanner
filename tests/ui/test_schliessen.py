@@ -19,6 +19,9 @@ from test_findings_seite import _boxes, _check, _env, _finding, _report
 CLOSE = "/findings/schliessen/"
 NEW = {"python313": ["3.13.18-1.1"]}
 OLD = {"python313": ["3.13.15-1.1"]}
+NEWER = FakeContainer(rpm=[{"name": "python313", "version": "3.13.20", "release": "1.1"}])
+CHANGED = ("Die Prüfung ergibt inzwischen etwas anderes (%s). Sieh dir den Kommentar noch "
+           "einmal an.")
 COMMENT = "Im Image ist eine neuere Version."
 TITLE = "CVE-BEISPIEL-%s | app | rpm/python313:3.13.16"
 STAYS = "Bleibt auch bei neuen Scans geschlossen."
@@ -34,9 +37,17 @@ def _setup(dojo, tags=(["dev"],)):
     return product, report
 
 
-def _post(client, report, ids, reason="Behoben", comment=COMMENT, query="", **more):
+def _shown(client, report):
+    """The hidden fields that say what the page shows of the checks, by finding."""
+    page = client.get("/findings/?bericht=%d" % report.pk).content.decode()
+    return dict(re.findall(r'<input type="hidden" name="(stand-[^"]*)" value="([^"]*)"', page))
+
+
+def _post(client, report, ids, reason="Behoben", comment=COMMENT, query="", shown=None, **more):
+    """``shown``: the hidden fields of an older page; by default those of the page as it is."""
     data = {"product": report.run.product_id, "bericht": report.pk, "finding": ids,
             "grund": reason, "kommentar": comment}
+    data.update(_shown(client, report) if shown is None else shown)
     data.update(more)
     response = client.post(CLOSE + query, data)
     jobs.wait_idle(10)
@@ -143,7 +154,7 @@ def test_the_other_reasons_need_no_check(job_db, client, dojo, cluster, reason, 
 def test_an_old_check_is_repeated_and_the_new_one_counts(job_db, client, dojo, cluster, pods,
                                                          status):
     product, report = _setup(dojo)
-    _check(_env(product, "dev"), rpm=NEW if status == Closure.SKIPPED else OLD, age=61)
+    _check(_env(product, "dev"), rpm=NEW, age=61)
     cluster.pods = [FakePod("web-1", [pods])]
     _close(client, report, ["1"])
 
@@ -162,6 +173,7 @@ def test_a_check_of_59_minutes_is_not_repeated(job_db, client, dojo, cluster):
 
 @pytest.mark.parametrize("before", ["missing", "failed", "void"])
 def test_a_check_that_does_not_count_is_made_once_for_all(job_db, client, dojo, cluster, before):
+    """The page showed no result, so what the check finds now must be looked at first."""
     product, report = _setup(dojo, [["dev"], ["dev"], ["dev", "prod"]])
     dev, prod = _env(product, "dev"), _env(product, "prod")
     _env(product, "preprod")  # of no finding
@@ -173,9 +185,15 @@ def test_a_check_that_does_not_count_is_made_once_for_all(job_db, client, dojo, 
     cluster.pods = [FakePod("web-1"), FakePod("web-2", namespace="zweiter")]
     _close(client, report, ["1", "2", "3"])
 
-    assert {c.status for c in Closure.objects.all()} == {Closure.CLOSED}
+    assert _rows()["1"] == (Closure.SKIPPED,
+                            CHANGED % "dev: neuer, installiert ist 3.13.18-1.1")
+    assert {c.status for c in Closure.objects.all()} == {Closure.SKIPPED}
     listings = [c for c in cluster.calls if "pods" in c]
     assert len(listings) == (2 if before == "void" else 1)
+
+    calls = len(cluster.calls)
+    _close(client, report, ["1", "2", "3"])
+    assert {s for s, _ in _rows().values()} == {Closure.CLOSED} and len(cluster.calls) == calls
 
 
 def test_an_added_namespace_with_the_old_version_locks(job_db, client, dojo, cluster):
@@ -280,6 +298,217 @@ def test_a_tag_that_is_not_classified_locks(job_db, client, dojo):
     assert evidence["tags"] == ["dev", "beispiel-modul"]
     assert evidence["plain_tags"] == ["beispiel-modul"]
     assert evidence["version"] == "3.13.16"
+
+
+# --- the check has changed since the page was shown ----------------------------------
+
+def _suggested(client, report):
+    page = client.get("/findings/?bericht=%d" % report.pk).content.decode()
+    return html.unescape(re.search(r'value="1"[^>]*data-suggestion="([^"]*)"', page).group(1))
+
+
+def _replace_check(environment, **kwargs):
+    environment.checks.all().delete()
+    return _check(environment, **kwargs)
+
+
+def test_a_repeat_with_another_version_does_not_close_with_the_old_text(job_db, client, dojo,
+                                                                        cluster):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW, age=61)
+    cluster.pods = [FakePod("web-1", [NEWER])]
+    comment = _suggested(client, report)
+    assert "installiert ist 3.13.18-1.1 (dev)" in comment
+    _close(client, report, ["1"], comment=comment)
+
+    message = CHANGED % "dev: neuer, installiert ist 3.13.20-1.1"
+    assert _rows() == {"1": (Closure.SKIPPED, message)} and not _posts(dojo)
+    assert Closure.objects.get().evidence["environments"]["dev"]["versions"] == ["3.13.20-1.1"]
+    assert message in _page(client)
+
+    # the page now shows the new result, and with its text the finding can be closed
+    comment = _suggested(client, report)
+    assert "installiert ist 3.13.20-1.1 (dev)" in comment
+    _close(client, report, ["1"], comment=comment)
+    assert dojo.notes == {1: [comment]}
+
+
+@pytest.mark.parametrize("comment", [None, "Selbst geschrieben."])
+def test_a_check_from_a_second_tab_does_not_close_with_the_old_text(job_db, client, dojo, cluster,
+                                                                    comment):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW)
+    shown, suggested = _shown(client, report), _suggested(client, report)
+    cluster.pods = [FakePod("web-1", [FakeContainer(
+        rpm=[{"name": "bash", "version": "5.2", "release": "1"}])])]
+    client.post("/findings/pruefen/", {"product": product.pk})
+    jobs.wait_idle(10)
+    _close(client, report, ["1"], comment=comment or suggested, shown=shown)
+
+    assert _rows() == {"1": (Closure.SKIPPED, CHANGED % "dev: nicht installiert")}
+    assert not _posts(dojo)
+
+
+def test_a_repeat_with_the_same_result_closes(job_db, client, dojo, cluster):
+    product, report = _setup(dojo, [["dev", "prod"]])
+    _check(_env(product, "dev"), rpm=NEW, age=61)
+    _check(_env(product, "prod"), rpm=NEW)
+    cluster.pods = [FakePod("web-7")]  # another pod, the same version
+    _close(client, report, ["1"])
+
+    assert cluster.calls and dojo.notes == {1: [COMMENT]}
+
+
+@pytest.mark.parametrize("now,text", [
+    ({}, "dev: neuer, installiert ist 3.13.18-1.1; prod: nicht installiert"),
+    ({"python313": ["3.13.18-1.1", "3.13.20-1.1"]},
+     "dev: neuer, installiert ist 3.13.18-1.1; prod: neuer, installiert ist 3.13.18-1.1, "
+     "3.13.20-1.1")])
+def test_one_changed_environment_of_several_is_enough(job_db, client, dojo, now, text):
+    product, report = _setup(dojo, [["dev", "prod"], ["dev"]])
+    _check(_env(product, "dev"), rpm=NEW)
+    prod = _env(product, "prod")
+    _check(prod, rpm=NEW)
+    shown = _shown(client, report)
+    _replace_check(prod, rpm=now)
+    _close(client, report, ["1", "2"], shown=shown)
+
+    assert _rows()["1"] == (Closure.SKIPPED, CHANGED % text)
+    assert dojo.notes == {2: [COMMENT]}  # not in prod
+
+
+@pytest.mark.parametrize("value", [None, "", "x", "0" * 64, "ä\x00\ud7ff", "of another finding"])
+def test_a_missing_or_forged_value_does_not_close(job_db, client, dojo, value):
+    product, report = _setup(dojo, [["dev"], ["dev", "prod"]])
+    _check(_env(product, "dev"), rpm=NEW)
+    _check(_env(product, "prod"), rpm=NEW)
+    shown = _shown(client, report)
+    if value is None:
+        del shown["stand-1"]
+    else:
+        shown["stand-1"] = shown["stand-2"] if value == "of another finding" else value
+    _close(client, report, ["1", "2"], shown=shown)
+
+    assert _rows()["1"] == (Closure.SKIPPED,
+                            CHANGED % "dev: neuer, installiert ist 3.13.18-1.1")
+    assert dojo.notes == {2: [COMMENT]}
+
+
+def test_a_lock_is_named_before_a_change(job_db, client, dojo):
+    product, report = _setup(dojo)
+    dev = _env(product, "dev")
+    _check(dev, rpm=NEW)
+    shown = _shown(client, report)
+    _replace_check(dev, rpm=OLD)
+    _close(client, report, ["1"], shown=shown)
+
+    assert _rows() == {"1": (Closure.SKIPPED, "läuft noch in dev")}
+
+
+@pytest.mark.parametrize("reason", ["False Positive", "Out of Scope"])
+def test_the_other_reasons_do_not_ask_what_the_page_showed(job_db, client, dojo, reason):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW)
+    _close(client, report, ["1"], reason, shown={})
+
+    assert dojo.notes == {1: [COMMENT]}
+
+
+def test_an_environment_added_in_defectdojo_was_not_on_the_page(job_db, client, dojo):
+    """A new look at the page would not show it either: that takes a new report."""
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW)
+    _check(_env(product, "prod"), rpm=NEW)
+    dojo.findings[1]["tags"] = ["dev", "prod"]
+    _close(client, report, ["1"])
+
+    status, message = _rows()["1"]
+    assert status == Closure.SKIPPED and not _posts(dojo)
+    assert message.startswith(CHANGED % (
+        "dev: neuer, installiert ist 3.13.18-1.1; prod: neuer, installiert ist 3.13.18-1.1"))
+    assert "seit dem Bericht" in message and "neuen Bericht" in message
+
+
+def test_an_environment_removed_in_defectdojo_changes_nothing(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev", "prod"]])
+    _check(_env(product, "dev"), rpm=NEW)
+    _check(_env(product, "prod"), rpm=NEW)
+    dojo.findings[1]["tags"] = ["dev"]
+    _close(client, report, ["1"])
+
+    assert dojo.notes == {1: [COMMENT]}
+
+
+def test_a_refused_form_keeps_comment_and_value_while_the_check_is_the_same(busy, client, dojo):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW)
+    shown = _shown(client, report)
+    page = client.post(CLOSE, {"product": product.pk, "bericht": report.pk, "finding": ["1"],
+                               "grund": "Behoben", "kommentar": "Mein Text", **shown})
+    page = page.content.decode()
+
+    assert shown and 'name="stand-1" value="%s"' % shown["stand-1"] in page
+    assert ">Mein Text</textarea>" in page and "etwas anderes" not in page
+
+
+@pytest.mark.parametrize("reason,replaced", [
+    ("Behoben", True), ("", True), ("False Positive", False), ("Out of Scope", False)])
+def test_a_refused_form_with_a_new_check_shows_the_new_suggestion(busy, client, dojo, reason,
+                                                                  replaced):
+    """Its page carries the value of the new check: the old text must not go with it."""
+    product, report = _setup(dojo, [["dev"], ["dev"]])
+    dev = _env(product, "dev")
+    _check(dev, rpm=NEW)
+    shown = _shown(client, report)
+    _replace_check(dev, rpm={"python313": ["3.13.20-1.1"]})
+    page = client.post(CLOSE, {"product": product.pk, "bericht": report.pk, "finding": ["1", "2"],
+                               "grund": reason, "kommentar": "Mein <b>Text", **shown})
+    page = page.content.decode()
+
+    current = _shown(client, report)
+    assert current != shown and 'name="stand-1" value="%s"' % current["stand-1"] in page
+    comment = html.unescape(re.search(r"<textarea[^>]*>(.*?)</textarea>", page, re.S).group(1))
+    if replaced:
+        assert comment == "python313: Finding nennt 3.13.16, installiert ist 3.13.20-1.1 (dev)."
+        assert "etwas anderes" in page and "„Mein &lt;b&gt;Text“" in page  # nothing is lost
+    else:
+        assert comment == "Mein <b>Text" and "etwas anderes" not in page
+
+
+def test_a_refused_form_with_a_new_check_does_not_repeat_the_token(db, client, dojo):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW)
+    response = _post(client, report, ["1"], comment="siehe " + TOKEN, shown={})
+
+    assert "etwas anderes" in _text(response) and TOKEN not in _text(response)
+
+
+def test_six_hundred_findings_with_a_changed_package(job_db, client, dojo, cluster):
+    product = make_product(url=dojo.url)
+    names = {n: "python313" if n % 3 else "libz1" for n in range(1, 601)}
+    dojo.findings = {n: fake_finding(n, "CVE-BEISPIEL-%d | app | rpm/%s:1.0" % (n, name),
+                                     tags=["dev", "prod"]) for n, name in names.items()}
+    report = _report(product, [_finding(n, name=name, version="1.0", tags=["dev", "prod"])
+                               for n, name in names.items()])
+    installed = {"python313": ["3.13.18-1.1"], "libz1": ["1.3-1"]}
+    _check(_env(product, "dev"), rpm=installed, age=61)
+    _check(_env(product, "prod"), rpm=installed)
+    cluster.pods = [FakePod("web-1", [FakeContainer(rpm=[
+        {"name": "python313", "version": "3.13.18", "release": "1.1"},
+        {"name": "libz1", "version": "1.4", "release": "1"}])])]
+    shown = _shown(client, report)
+    assert len(shown) == 600
+    response = client.post(CLOSE, {
+        "product": product.pk, "bericht": report.pk, "finding": [str(n) for n in names],
+        "grund": "Behoben", "kommentar": COMMENT, **shown})
+    assert response.status_code == 302
+    jobs.wait_idle(60)
+
+    rows = _rows()
+    for n, name in names.items():
+        assert rows[str(n)][0] == (Closure.CLOSED if name == "python313" else Closure.SKIPPED)
+    assert set(dojo.notes) == {n for n, name in names.items() if name == "python313"}
+    assert "400 geschlossen" in _page(client) and "200 übersprungen" in _page(client)
 
 
 # --- the finding has changed -------------------------------------------------------
@@ -505,6 +734,7 @@ def test_an_unexpected_error_before_sending_concerns_one_finding(job_db, client,
                                                                   monkeypatch):
     product, report = _setup(dojo, [["dev"]] * 2)
     _check(_env(product, "dev"), rpm=NEW)
+    shown = _shown(client, report)
     real, calls = services.lock_reason, []
 
     def broken_once(*args):
@@ -514,7 +744,7 @@ def test_an_unexpected_error_before_sending_concerns_one_finding(job_db, client,
         return real(*args)
 
     monkeypatch.setattr(services, "lock_reason", broken_once)
-    job = _close(client, report, ["1", "2"])
+    job = _close(client, report, ["1", "2"], shown=shown)
 
     assert job.status == Job.DONE and dojo.notes == {2: [COMMENT]}
     assert _rows()["1"] == (Closure.FAILED, "Nicht abgeschickt. " + jobs.UNEXPECTED)
@@ -667,7 +897,7 @@ def test_the_service_refuses_what_is_not_in_the_report(job_db, dojo):
     for ids, reason, comment in ((["1", "99"], "Behoben", "x"), (["1"], "Egal", "x"),
                                  (["1"], "Behoben", " "), (["1"], "Behoben", TOKEN)):
         with pytest.raises(ValueError) as error:
-            services.close_findings(job, report, ids, reason, comment)
+            services.close_findings(job, report, ids, reason, comment, {})
         assert TOKEN not in str(error.value)
     assert not dojo.requests and not Closure.objects.exists()
 
@@ -683,14 +913,14 @@ def test_closing_is_not_a_get(db, client):
 def test_double_submit_closes_once(job_db, client, dojo):
     product, report = _setup(dojo, [["dev"], ["dev"]])
     _check(_env(product, "dev"), rpm=NEW)
-    second = []
+    second, shown = [], _shown(client, report)
 
     def before(kind, finding_id):
         if not second:  # while the first job is running
             second.append(None)
             second[0] = Client().post(CLOSE, {
                 "product": product.pk, "bericht": report.pk, "finding": ["1", "2"],
-                "grund": "Behoben", "kommentar": COMMENT})
+                "grund": "Behoben", "kommentar": COMMENT, **shown})
             connection.close()
 
     dojo.before = before
@@ -786,7 +1016,8 @@ def test_more_than_a_thousand_ticks_arrive(db, client, dojo, monkeypatch):
     response = client.post(CLOSE, {"product": product.pk, "bericht": report.pk, "finding": ids,
                                    "grund": "False Positive", "kommentar": COMMENT})
 
-    assert response.status_code == 302 and started == [(report, ids, "False Positive", COMMENT)]
+    assert response.status_code == 302 and started == [
+        (report, ids, "False Positive", COMMENT, dict.fromkeys(ids, ""))]
 
 
 def test_the_summary_is_the_one_of_the_last_closing(job_db, client, dojo):

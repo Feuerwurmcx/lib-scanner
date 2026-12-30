@@ -7,11 +7,12 @@ import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import (Any, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, Optional,
+                    Sequence, Tuple)
 
 from django.conf import settings
-from django.db import Error as DatabaseError
 from django.core.paginator import Page, Paginator
+from django.db import Error as DatabaseError
 from django.db import transaction
 from django.db.models import F, IntegerField, Max, Q
 from django.db.models.functions import Coalesce
@@ -248,8 +249,9 @@ def _target_name(target: Target) -> str:
     return "%s (%s)" % (name, target.selector) if target.selector else name
 
 
-def _read_environment(reader: ClusterReader, targets: Sequence[Target],
-                      ignored: Sequence[str]) -> Tuple[Optional[List[dict]], str]:
+def _read_environment(reader: ClusterReader, targets: Sequence[Target], ignored: Sequence[str],
+                      progress: Callable[[int, int, str], None]
+                      ) -> Tuple[Optional[List[dict]], str]:
     """``(PackageSets as dicts, "")``, or ``(None, why)`` if a target cannot be read."""
     contexts = {}  # namespace -> contexts it is read in
     for target in targets:
@@ -257,7 +259,7 @@ def _read_environment(reader: ClusterReader, targets: Sequence[Target],
     sets, errors = [], []
     for target in targets:
         try:
-            found = reader.read_target(target, ignored)
+            found = reader.read_target(target, ignored, progress)
         except Exception as exc:  # whatever it is: an older check must not stay
             reason = str(exc)
             if not isinstance(exc, jobs.KNOWN_ERRORS):
@@ -304,8 +306,12 @@ def check_environments(job: Job, environments: Sequence[Environment]) -> None:
     # before any pod is listed: a later environment may reuse what was read for an earlier one
     read_from = timezone.now()
     for number, one in enumerate(environments, 1):
-        jobs.report_progress(job, "Prüfe Umgebung %d von %d: %s"
-                             % (number, len(environments), one.tag))
+        where = "Prüfe Umgebung %d von %d: %s" % (number, len(environments), one.tag)
+        jobs.report_progress(job, where)
+
+        def progress(number: int, total: int, name: str, where: str = where) -> None:
+            jobs.report_progress(job, "%s, Pod %d von %d: %s" % (where, number, total, name))
+
         # targets, ignored containers and signature of one moment: if the
         # settings change from here on, this check does not count for them
         with transaction.atomic():
@@ -315,7 +321,7 @@ def check_environments(job: Job, environments: Sequence[Environment]) -> None:
             targets = [t.to_target() for t in environment.targets.all()]
             ignored = environment.ignored_containers
         signature = environment_signature(targets, ignored)
-        sets, error = _read_environment(reader, targets, ignored)
+        sets, error = _read_environment(reader, targets, ignored, progress)
         _store_check(environment.pk, signature, sets, error, read_from)
 
 
@@ -393,13 +399,6 @@ def environment_state(environment: Environment) -> EnvState:
     return EnvState(environment, [PackageSet.from_dict(s) for s in check.sets], check.created)
 
 
-def latest_sets(environment: Environment
-                ) -> Tuple[Optional[List[PackageSet]], Optional[datetime]]:
-    """``(None, None)`` without a check that counts, ``(None, time)`` if it failed."""
-    state = environment_state(environment)
-    return state.sets, state.checked
-
-
 def has_report(job: Job) -> bool:
     """Did this job of kind "bericht" store its report? Only one job runs at a time."""
     return Report.objects.filter(
@@ -446,6 +445,7 @@ class FindingRow:
     url: str
     lock: str  # why it must not be closed as fixed; "" if it may be
     suggestion: str  # comment for "Behoben", "" if there is none
+    shown: str  # the results on the page, to be sent with the form: _shown_results
     note: str = ""
     grade: str = ""
     sent: bool = False  # sent before, and nobody knows with what result
@@ -491,6 +491,17 @@ def _unresolved(product: Product):
     """Closures sent with an unknown result, of any time: until that is known,
     their findings must not be sent again."""
     return product.closures.filter(status=Closure.SENT)
+
+
+def _shown_results(entry: dict, results: Mapping[str, EnvResult]) -> str:
+    """The state and versions in ``results`` (by environment) as one short value.
+
+    A page carries it for each finding, so that a closing can tell whether the
+    checks still say what the comment was written for.
+    """
+    text = json.dumps([entry["type"], entry["name"], entry["version"], sorted(
+        [tag, result.state, list(result.versions)] for tag, result in results.items())])
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 def findings_of(report: Report) -> FindingsData:
@@ -541,14 +552,11 @@ def findings_of(report: Report) -> FindingsData:
                 title=entry["title"], tags=entry["tags"], evidence=entry["beleg"],
                 url=finding_url(product, entry["finding_id"]),
                 lock=lock_reason(entry["tags"], environments, plain, own),
-                suggestion=suggestion, note=entry["hinweis"], grade=entry["beleg_guete"],
+                suggestion=suggestion, shown=_shown_results(entry, own),
+                note=entry["hinweis"], grade=entry["beleg_guete"],
                 sent=entry["finding_id"] in unresolved,
                 sent_message=unresolved.get(entry["finding_id"], "")))
     return FindingsData(rows, states, left_out)
-
-
-def package_rows(report: Report) -> List[PackageRow]:
-    return findings_of(report).rows
 
 
 # --- closing ------------------------------------------------------------------------
@@ -558,6 +566,11 @@ _TOO_OLD = "Die Prüfung ist inzwischen älter als 60 Minuten"
 _AHEAD = "Der Zeitpunkt der Prüfung liegt in der Zukunft"
 _UNRESOLVED = ("Ergebnis unbekannt: Das Finding wurde schon einmal abgeschickt. Sieh in "
                "DefectDojo nach.")
+_CHANGED = ("Die Prüfung ergibt inzwischen etwas anderes (%s). Sieh dir den Kommentar noch "
+            "einmal an.")
+# the page shows the environments of the report, so looking again would not help
+_NEW_ENVIRONMENTS = (" Das Finding hat seit dem Bericht weitere Umgebungen bekommen (%s). "
+                     "Erstell dafür einen neuen Bericht.")
 _NOT_REPEATED = ("Die wiederholte Prüfung wurde nicht gespeichert, oder die Umgebung wurde "
                  "inzwischen geändert")
 
@@ -591,13 +604,16 @@ def _difference(entry: dict, now: DojoFinding) -> str:
 
 
 class _Closing:
-    """One order: the chosen findings of a report, one reason, one comment."""
+    """One order: the chosen findings of a report, one reason, one comment.
+
+    ``shown`` is what the page showed of the checks: finding id to FindingRow.shown.
+    """
 
     def __init__(self, job: Job, report: Report, entries: List[dict], reason: str,
-                 comment: str) -> None:
+                 comment: str, shown: Mapping[str, str]) -> None:
         self._job, self._report, self._entries = job, report, entries
         self._product = report.run.product
-        self._reason, self._comment = reason, comment
+        self._reason, self._comment, self._shown = reason, comment, shown
         self._client = clients.dojo_client(self._product.dojo_url)
         self._pending = list(entries)  # those without a row of this job
         # environments whose check is repeated by this job, and since when
@@ -662,7 +678,7 @@ class _Closing:
             jobs.print_traceback()
             self._repeat_error = "Die Prüfung ließ sich nicht wiederholen: %s" % exc
 
-    def _judge(self, now: Finding) -> Tuple[str, dict]:
+    def _judge(self, entry: dict, now: Finding) -> Tuple[str, dict]:
         """``(why it must not be closed or "", evidence)``, from the settings, the
         checks and the tags of this moment."""
         fixed = self._reason == _FIXED
@@ -670,10 +686,15 @@ class _Closing:
                   self._product.environments.order_by("pk").prefetch_related("targets")]
         plain = {p.tag for p in self._product.plain_tags.all()}
         results, evidence = {}, {}
+        on_page = {}  # what the page would show now: the environments of the report
         for state in states:
-            if state.tag not in now.tags:
+            if state.tag not in now.tags and state.tag not in entry["tags"]:
                 continue
             result = state.result(now.type, now.name, now.version)
+            if state.tag in entry["tags"]:
+                on_page[state.tag] = result
+            if state.tag not in now.tags:
+                continue
             if fixed:
                 result = self._counting(state, result)
             results[state.tag] = result
@@ -681,10 +702,23 @@ class _Closing:
                 "state": result.state, "versions": list(result.versions),
                 "detail": result.detail, "unreadable": list(result.unreadable),
                 "checked": state.checked.isoformat() if state.checked else None}
-        lock = lock_reason(now.tags, [s.tag for s in states], plain, results) if fixed else ""
+        lock = ""
+        if fixed:
+            lock = (lock_reason(now.tags, [s.tag for s in states], plain, results)
+                    or self._change(entry, on_page, results))
         return lock, {"required": fixed, "version": now.version, "tags": list(now.tags),
                       "plain_tags": [t for t in now.tags if t in plain],
                       "environments": evidence}
+
+    def _change(self, entry: dict, on_page: Mapping[str, EnvResult],
+                results: Mapping[str, EnvResult]) -> str:
+        """What the checks say now, if the page the order came from did not show it."""
+        added = [tag for tag in results if tag not in on_page]
+        if not added and self._shown.get(entry["finding_id"]) == _shown_results(entry, on_page):
+            return ""
+        text = _CHANGED % "; ".join("%s: %s" % (tag, _result_text(r.state, r.versions, "ist"))
+                                    for tag, r in {**on_page, **results}.items())
+        return text + _NEW_ENVIRONMENTS % ", ".join(added) if added else text
 
     def _counting(self, state: EnvState, result: EnvResult) -> EnvResult:
         """``result``, unless its check must not be relied on."""
@@ -709,7 +743,7 @@ class _Closing:
                     lock, evidence = ("Das Finding wurde seit diesem Bericht schon geschlossen. "
                                       "Ist es noch offen, erstell einen neuen Bericht."), {}
                 else:
-                    lock, evidence = self._judge(now.finding)
+                    lock, evidence = self._judge(entry, now.finding)
                 row = self._create(entry, Closure.SKIPPED if lock else Closure.SENT, lock,
                                    evidence)
         except DatabaseError as exc:
@@ -762,12 +796,14 @@ class _Closing:
 
 
 def close_findings(job: Job, report: Report, finding_ids: Sequence[str], reason: str,
-                   comment: str) -> None:
+                   comment: str, shown: Mapping[str, str]) -> None:
     """Close the findings in DefectDojo, one after the other, each at most once.
 
     Every finding gets a Closure with what became of it, and it is written
-    before anything is sent. Raises DojoError or ValueError if the rest was
-    not tried.
+    before anything is sent. ``shown`` maps the findings to what the page showed
+    of the checks (FindingRow.shown): "Behoben" closes only what is still like
+    that, because the comment was written for it. Raises DojoError or ValueError
+    if the rest was not tried.
     """
     wanted = set(finding_ids)
     entries = {e["finding_id"]: e for e in report.data["findings"] if e["finding_id"] in wanted}
@@ -775,13 +811,15 @@ def close_findings(job: Job, report: Report, finding_ids: Sequence[str], reason:
             or not comment.strip() or clients.contains_token(comment)):
         raise ValueError("Der Auftrag passt nicht zum Bericht. Es wurde nichts geschlossen.")
     chosen = [entries[i] for i in dict.fromkeys(finding_ids)]
-    _Closing(job, report, chosen, reason, comment).run()
+    _Closing(job, report, chosen, reason, comment, shown).run()
 
 
-def start_closing(report: Report, finding_ids: Sequence[str], reason: str, comment: str) -> Job:
+def start_closing(report: Report, finding_ids: Sequence[str], reason: str, comment: str,
+                  shown: Mapping[str, str]) -> Job:
     """Raises jobs.Busy."""
-    return jobs.start(report.run.product, "schliessen",
-                      lambda job: close_findings(job, report, finding_ids, reason, comment))
+    return jobs.start(
+        report.run.product, "schliessen",
+        lambda job: close_findings(job, report, finding_ids, reason, comment, shown))
 
 
 def _label(vuln_id: str, package: Optional[str], finding_id: str) -> str:
@@ -1046,6 +1084,17 @@ def refresh_problem(product: Product) -> str:
     return job.refresh_note if job else ""
 
 
+def _result_text(state: str, versions: Sequence[str], verb: str) -> str:
+    """The result of one environment in words; ``verb`` is "ist" or "war"."""
+    if state == "weg":
+        return "nicht installiert"
+    if state == "neuer":
+        return "neuer, installiert %s %s" % (verb, ", ".join(versions))
+    if state == "noch_da":
+        return "noch da (%s)" % (", ".join(versions) or "Version unbekannt")
+    return "nicht prüfbar"
+
+
 @dataclass
 class EnvEvidence:
     tag: str
@@ -1057,14 +1106,7 @@ class EnvEvidence:
 
     @property
     def text(self) -> str:
-        versions = ", ".join(self.versions)
-        if self.state == "weg":
-            return "nicht installiert"
-        if self.state == "neuer":
-            return "neuer, installiert war %s" % versions
-        if self.state == "noch_da":
-            return "noch da (%s)" % (versions or "Version unbekannt")
-        return "nicht prüfbar"
+        return _result_text(self.state, self.versions, "war")
 
 
 @dataclass

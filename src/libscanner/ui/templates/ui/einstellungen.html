@@ -13,6 +13,7 @@
     <label>Adresse <input type="text" name="dojo_url" value="{{ address_form.dojo_url.value|default_if_none:'' }}" placeholder="https://dojo.example"></label>
     {% if address_form.dojo_url.errors %}<p class="error">{{ address_form.dojo_url.errors|join:" " }}</p>{% endif %}
     {% if unencrypted %}<p class="warn">Achtung: Bei dieser Adresse geht dein Token unverschlüsselt über das Netz. Nimm https://, wenn es geht.</p>{% endif %}
+    {% if other_addresses %}<p class="warn message" id="other-address">Produkte gibt es hier auch unter {% if other_addresses|length == 1 %}einer anderen Adresse{% else %}anderen Adressen{% endif %}: <strong>{{ other_addresses|join:", " }}</strong>. Deren Umgebungen, Läufe und Verlauf werden nicht übernommen. Sie bleiben dort gespeichert und sind wieder da, sobald du die alte Adresse speicherst und das Produkt wieder wählst. Findings, die dort auf „Ergebnis unbekannt“ stehen, sind unter der jetzigen Adresse nicht bekannt: Sieh in DefectDojo nach, bevor du sie hier noch einmal schließt.</p>{% endif %}
     <button class="btn">Adresse speichern</button>
   </form>
   <form class="card" method="post" action="{% url 'produkt' %}">{% csrf_token %}

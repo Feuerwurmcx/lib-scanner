@@ -12,6 +12,10 @@ class CollectError(Exception):
     pass
 
 
+class KubectlTimeout(CollectError):
+    """kubectl gave no answer in time."""
+
+
 class Kubectl:
     def __init__(self, base: Sequence[str], context: Optional[str],
                  runner: Callable) -> None:
@@ -27,7 +31,7 @@ class Kubectl:
             res = self.runner(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               timeout=timeout)
         except subprocess.TimeoutExpired:
-            raise CollectError("Zeitüberschreitung (%d s): %s" % (timeout, " ".join(argv)))
+            raise KubectlTimeout("Zeitüberschreitung (%d s): %s" % (timeout, " ".join(argv)))
         except OSError as exc:
             raise CollectError("kubectl nicht ausführbar (%s): %s" % (exc, " ".join(argv)))
         stderr = (res.stderr or b"").decode("utf-8", errors="replace").strip()

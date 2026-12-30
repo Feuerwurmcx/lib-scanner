@@ -30,9 +30,23 @@ def _check_argument(value: str, label: str) -> str:
     return value
 
 
+class TextField(forms.CharField):
+    """A text that is stored or shown: never the token, not even on the refused page."""
+
+    def clean(self, value):
+        if clients.contains_token(value or ""):
+            raise forms.ValidationError("Das Feld enthält den Wert von DEFECTDOJO_TOKEN. "
+                                        "Er wurde deshalb verworfen.")
+        return super().clean(value)
+
+    def bound_data(self, data, initial):
+        shown = super().bound_data(data, initial)
+        return "" if clients.contains_token(shown or "") else shown
+
+
 class AddressForm(forms.Form):
-    dojo_url = forms.CharField(label="DefectDojo-URL",
-                               error_messages={"required": "Trag die Adresse ein."})
+    dojo_url = TextField(label="DefectDojo-URL",
+                         error_messages={"required": "Trag die Adresse ein."})
 
     def clean_dojo_url(self) -> str:
         try:
@@ -44,9 +58,9 @@ class AddressForm(forms.Form):
 class TargetForm(forms.Form):
     """One row; a row that is left empty is no target."""
 
-    context = forms.CharField(required=False)
-    namespace = forms.CharField(required=False)
-    selector = forms.CharField(required=False)
+    context = TextField(required=False)
+    namespace = TextField(required=False)
+    selector = TextField(required=False)
 
     def clean_context(self) -> str:
         return _check_argument(self.cleaned_data["context"], "Kontext")
@@ -89,8 +103,8 @@ TargetFormSet = forms.formset_factory(TargetForm, formset=_TargetFormSet, extra=
 
 
 class EnvironmentForm(forms.Form):
-    tag = forms.CharField(strip=False, error_messages={"required": "Tag fehlt."})
-    ignored = forms.CharField(label="Ignorierte Container", required=False, strip=False)
+    tag = TextField(strip=False, error_messages={"required": "Tag fehlt."})
+    ignored = TextField(label="Ignorierte Container", required=False, strip=False)
 
     def __init__(self, *args, known_tags=(), with_tag=True, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -116,7 +130,7 @@ class EnvironmentForm(forms.Form):
 
 
 class PlainTagForm(forms.Form):
-    tag = forms.CharField(strip=False, error_messages={"required": "Tag fehlt."})
+    tag = TextField(strip=False, error_messages={"required": "Tag fehlt."})
 
     def clean_tag(self) -> str:
         tag = self.cleaned_data["tag"]
@@ -132,8 +146,8 @@ class RunForm(forms.Form):
 
     target = forms.ChoiceField(error_messages={"required": "Wähle eine Umgebung.",
                                                "invalid_choice": _GONE_TARGET})
-    selector = forms.CharField(error_messages={"required": "Selektor fehlt."})
-    container = forms.CharField(error_messages={"required": "Container fehlt."})
+    selector = TextField(error_messages={"required": "Selektor fehlt."})
+    container = TextField(error_messages={"required": "Container fehlt."})
 
     def __init__(self, *args, targets=(), **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -155,9 +169,9 @@ class ReportForm(forms.Form):
 
     run = forms.ChoiceField(error_messages={"required": "Wähle einen gültigen Lauf.",
                                             "invalid_choice": "Wähle einen gültigen Lauf."})
-    tag = forms.CharField(strip=False, error_messages={"required": "Tag fehlt."})
-    coverage = forms.CharField(error_messages={"required": "Testabdeckung fehlt."})
-    image_digest = forms.CharField(required=False)
+    tag = TextField(strip=False, error_messages={"required": "Tag fehlt."})
+    coverage = TextField(error_messages={"required": "Testabdeckung fehlt."})
+    image_digest = TextField(required=False)
 
     def __init__(self, *args, runs=(), known_tags=(), **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -220,6 +234,10 @@ class CloseForm(forms.Form):
         super().__init__(*args, **kwargs)
         self.fields["finding"].choices = [
             (f["finding_id"], f["finding_id"]) for f in report.data["findings"]]
+
+    def shown(self, finding_id: str) -> str:
+        """What the page the form came from showed of the checks; "" if it does not say."""
+        return self.data.get("stand-" + finding_id, "")
 
     def clean_finding(self) -> list:
         return list(dict.fromkeys(self.cleaned_data["finding"]))
