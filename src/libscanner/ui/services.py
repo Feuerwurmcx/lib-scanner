@@ -10,7 +10,10 @@ from typing import Any, Callable, Collection, Dict, Iterable, List, Optional, Se
 
 from django.conf import settings
 from django.db import Error as DatabaseError
+from django.core.paginator import Page, Paginator
 from django.db import transaction
+from django.db.models import F, IntegerField, Max, Q
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from libscanner.collect import collect
@@ -20,7 +23,7 @@ from libscanner.rundir import InvalidRun, load_run
 from libscanner.verdict import normalize_name
 from libscanner.ui import clients, jobs
 from libscanner.ui.cluster import ClusterReader, PackageSet, Target
-from libscanner.ui.dojo import REASONS, CloseResult, DojoError, DojoFinding
+from libscanner.ui.dojo import REASONS, CloseResult, DojoClient, DojoError, DojoFinding
 from libscanner.ui.models import (ClusterTarget, Closure, EnvCheck, Environment, Job, Product,
                                   Report, Run, environment_signature)
 from libscanner.ui.rules import EnvResult, comment_line, evaluate, lock_reason
@@ -202,12 +205,32 @@ def create_report(job: Job, run: Run, tag: str, coverage: float,
         raise ValueError("%s: %s" % (lead, "; ".join(exc.problems)))
     product = run.product
     jobs.report_progress(job, "Lese die aktiven Findings")
-    findings = clients.dojo_client(product.dojo_url).active_findings(product.dojo_id)
+    client = clients.dojo_client(product.dojo_url)
+    findings = client.active_findings(product.dojo_id)
     store_tags(product, findings)  # all of them, before the filter
+    _refresh_for_report(job, product, findings, client)
     jobs.report_progress(job, "Bewerte die Findings")
     data = report_of(loaded, findings, coverage, DEFAULT_THRESHOLD, [tag])
     return Report.objects.create(run=run, tag=tag, coverage="%g" % coverage,
                                  data=_scrubbed(data))
+
+
+def _refresh_for_report(job: Job, product: Product, active: Sequence[Finding],
+                        client: DojoClient) -> None:
+    """A history that cannot be refreshed does not cost the report."""
+    try:
+        jobs.report_progress(job, "Frage den Stand der geschlossenen Findings ab")
+        refresh_closures(product, active, client)
+    except Exception as exc:
+        known = isinstance(exc, jobs.KNOWN_ERRORS + (DatabaseError,))
+        if not known:
+            jobs.print_traceback()
+        _note(job, "%s: %s" % (REFRESH_FAILED, str(exc) if known else jobs.UNEXPECTED))
+
+
+def _note(job: Job, text: str) -> None:
+    """Something the job could not do; saved with its end, see jobs.start."""
+    job.message = clients.scrub(" ".join(p for p in (job.message, text) if p))
 
 
 def start_report(run: Run, tag: str, coverage: float, image_digest: Optional[str]) -> Job:
@@ -222,6 +245,7 @@ def start_report(run: Run, tag: str, coverage: float, image_digest: Optional[str
 # --- the check of the environments ----------------------------------------------
 
 _NO_PODS = "keine laufenden Pods"
+_CHECK_LOST = "Das Ergebnis der Prüfung ließ sich nicht speichern"
 
 
 def _target_name(target: Target) -> str:
@@ -320,8 +344,7 @@ def _check_after_report(job: Job) -> None:
                 lost = True
         if lost:
             # nothing else would show it; saved with the end of the job
-            job.message = clients.scrub(
-                "Das Ergebnis der Prüfung ließ sich nicht speichern: %s" % exc)
+            _note(job, "%s: %s" % (_CHECK_LOST, exc))
 
 
 def start_check(product: Product) -> Job:
@@ -407,12 +430,11 @@ def unfinished_check(product: Product,
     # a report that never came into being had no check to do
     job = next((j for j in last
                 if j.kind != "bericht" or j.status == Job.DONE or has_report(j)), None)
-    if job is None:
+    # A job that ended well checked every environment it saw. One without a check
+    # was added since, and one that looks old or ahead now is the clock's doing.
+    if job is None or (job.status == Job.DONE and _CHECK_LOST not in job.message):
         return None
     behind = [s for s in states if s.checked is None or s.checked < job.started or s.ahead]
-    # after a good job an environment without a check was added since: nothing is missing
-    if job.status == Job.DONE and not job.message:
-        behind = [s for s in behind if s.checked]
     return UnfinishedCheck(job, behind) if behind else None
 
 
@@ -820,3 +842,197 @@ def last_closing(product: Product) -> Optional[ClosingSummary]:
         job, rows[0].reason if rows else "",
         sum(1 for r in rows if r.status in (Closure.CLOSED, Closure.REOPENED)), others,
         {r.finding_id: r.message for r in rows if r.status in (Closure.FAILED, Closure.SKIPPED)})
+
+
+# --- history ----------------------------------------------------------------------
+
+REFRESH_FAILED = "Der Stand der geschlossenen Findings ließ sich nicht aktualisieren"
+# A finding still open may be closed a while after the request: DefectDojo, or a
+# proxy before it, can take long. Only after this time it counts as not closed.
+_NOT_EFFECTIVE_AFTER = timedelta(minutes=10)
+# The entries that say something about the finding as it is now.
+_ASKABLE = (Closure.CLOSED, Closure.SENT, Closure.REOPENED)
+_NOT_READ = "Der Stand ließ sich nicht lesen."
+_ORDERS_PER_PAGE = 50
+
+
+def _newest_askable(product: Product, **filters):
+    """``{"finding_id": ..., "newest": pk}`` of the newest askable entry per finding."""
+    return (product.closures.filter(status__in=_ASKABLE, **filters)
+            .values("finding_id").annotate(newest=Max("pk")))
+
+
+def has_closures_to_ask(product: Product) -> bool:
+    return product.closures.filter(status__in=_ASKABLE).exists()
+
+
+def refresh_closures(product: Product, active: Sequence[Finding], client: DojoClient) -> int:
+    """Bring the history up to date; returns how many findings are newly reopened.
+
+    ``active`` are all active findings of the product. Only the newest askable
+    entry of a finding changes. Reads only; raises DojoError if the token is
+    refused.
+    """
+    open_ids = {finding.id for finding in active}
+    newest = _newest_askable(product).values("newest")  # a subquery, however many
+    reopened = 0
+    sent = []
+    now = timezone.now()
+    with transaction.atomic():
+        for row in product.closures.filter(pk__in=newest).order_by("pk"):
+            if row.status == Closure.SENT:
+                sent.append(row)
+                continue
+            status = Closure.REOPENED if row.finding_id in open_ids else Closure.CLOSED
+            reopened += status == Closure.REOPENED and row.status == Closure.CLOSED
+            Closure.objects.filter(pk=row.pk).update(status=status, checked=now)
+    # one by one: the list does not say whether the closing carried out what was asked
+    for row in sent:
+        _resolve(row, client)
+    return reopened
+
+
+def _resolve(row: Closure, client: DojoClient) -> None:
+    """What became of a finding that was sent with an unknown result."""
+    status, message = Closure.SENT, row.message
+    try:
+        state = client.finding(row.finding_id)
+    except DojoError as exc:
+        if exc.status == 401:
+            raise
+        message = "%s %s" % (_NOT_READ, exc)
+    else:
+        age = timezone.now() - row.created
+        if not state.active and state.marked_as(row.reason):
+            status = Closure.CLOSED
+            message = ("Beim Nachlesen war das Finding geschlossen. Ob dein Kommentar dort "
+                       "steht, siehst du in DefectDojo.")
+        elif not state.active:
+            status = Closure.FAILED
+            message = ("Das Finding ist in DefectDojo geschlossen, aber nicht als %s markiert. "
+                       "Prüfe es dort." % row.reason)
+        elif timedelta(0) <= age < _NOT_EFFECTIVE_AFTER:
+            if message.startswith(_NOT_READ):  # it can be read now
+                message = "Stand unklar: Das Finding ist noch aktiv."
+        else:  # old enough, or of an unknown age: the clock was changed since
+            status = Closure.FAILED
+            message = ("Das Schließen ist nicht wirksam geworden: Das Finding ist noch aktiv. "
+                       "Der Kommentar kann trotzdem schon gespeichert sein. Sieh in DefectDojo "
+                       "nach, bevor du es erneut versuchst.")
+    Closure.objects.filter(pk=row.pk).update(status=status, message=clients.scrub(message),
+                                             checked=timezone.now())
+
+
+def _refresh(job: Job) -> None:
+    product = job.product
+    jobs.report_progress(job, "Lese die aktiven Findings")
+    client = clients.dojo_client(product.dojo_url)
+    active = client.active_findings(product.dojo_id)
+    store_tags(product, active)
+    jobs.report_progress(job, "Frage den Stand der geschlossenen Findings ab")
+    refresh_closures(product, active, client)
+
+
+def start_refresh(product: Product) -> Job:
+    """Raises jobs.Busy."""
+    return jobs.start(product, "verlauf", _refresh)
+
+
+def refresh_problem(product: Product) -> str:
+    """Why the last attempt to refresh failed; "" if it did not."""
+    job = (product.jobs.filter(Q(kind="verlauf") | Q(kind="bericht", status=Job.DONE))
+           .exclude(status=Job.RUNNING).order_by("-pk").first())
+    if job is None:
+        return ""
+    if job.kind == "verlauf" and job.status != Job.DONE:
+        return "Der Stand ließ sich nicht aktualisieren. %s" % job.message
+    return job.message if REFRESH_FAILED in job.message else ""
+
+
+@dataclass
+class EnvEvidence:
+    tag: str
+    state: str
+    versions: List[str]
+    detail: str
+    unreadable: List[str]
+    checked: Optional[datetime]
+
+    @property
+    def text(self) -> str:
+        versions = ", ".join(self.versions)
+        if self.state == "weg":
+            return "nicht installiert"
+        if self.state == "neuer":
+            return "neuer, installiert war %s" % versions
+        if self.state == "noch_da":
+            return "noch da (%s)" % (versions or "Version unbekannt")
+        return "nicht prüfbar"
+
+
+@dataclass
+class Entry:
+    """One closure, ready for the page."""
+
+    closure: Closure
+    url: str
+    environments: List[EnvEvidence]
+    superseded: bool  # a newer entry of the finding says how it is now
+    # from when on a finding that is still active counts as not closed
+    resolvable: Optional[datetime]
+
+
+@dataclass
+class Order:
+    """The entries of one closing, or one entry whose job is gone."""
+
+    created: datetime
+    reason: str
+    comment: str
+    entries: List[Entry]
+
+
+def history(product: Product, number: Any) -> Tuple[Page, List[Order]]:
+    """One page of the closings of a product, the newest first.
+
+    ``number`` is what the address asks for, whatever it is. The number of
+    database queries does not grow with the number of entries.
+    """
+    # a row without a job is an order of its own, told apart by its negative key
+    groups = (product.closures
+              .values(group=Coalesce("job_id", -F("pk"), output_field=IntegerField()))
+              .annotate(newest=Max("pk")).order_by("-newest"))
+    page = Paginator(groups, _ORDERS_PER_PAGE).get_page(number)
+    keys = [g["group"] for g in page.object_list]
+    rows = list(product.closures.filter(
+        Q(job_id__in=[k for k in keys if k > 0])
+        | Q(job_id=None, pk__in=[-k for k in keys if k < 0])).order_by("pk"))
+    newest = {r["finding_id"]: r["newest"] for r in _newest_askable(
+        product, finding_id__in=[r.finding_id for r in rows])}
+    now = timezone.now()
+    grouped = {}  # type: Dict[int, List[Closure]]
+    for row in rows:
+        grouped.setdefault(row.job_id or -row.pk, []).append(row)
+    orders = []
+    for key in keys:
+        found = grouped.get(key)
+        if not found:
+            continue  # deleted meanwhile
+        first = found[0]
+        orders.append(Order(first.created, first.reason, first.comment, [
+            _entry(product, row, row.pk < newest.get(row.finding_id, 0)
+                   and row.status in _ASKABLE, now) for row in found]))
+    return page, orders
+
+
+def _entry(product: Product, row: Closure, superseded: bool, now: datetime) -> Entry:
+    environments = []
+    for tag, result in row.evidence.get("environments", {}).items():
+        checked = result.get("checked")
+        environments.append(EnvEvidence(
+            tag, result["state"], result["versions"], result["detail"], result["unreadable"],
+            datetime.fromisoformat(checked) if checked else None))
+    resolvable = None
+    if row.status == Closure.SENT and timedelta(0) <= now - row.created < _NOT_EFFECTIVE_AFTER:
+        resolvable = row.created + _NOT_EFFECTIVE_AFTER
+    return Entry(row, finding_url(product, row.finding_id), environments, superseded, resolvable)

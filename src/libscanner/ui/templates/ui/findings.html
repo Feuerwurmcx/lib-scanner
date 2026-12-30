@@ -23,7 +23,7 @@
     <ul>{% for state in environments %}
       <li><strong>{{ state.tag }}</strong>:
         {% if state.error %}<span class="st bad">✗ Prüfung fehlgeschlagen</span> <span class="dim">{{ state.checked|date:"d.m.Y H:i" }}</span><div class="message">{{ state.error }}</div>
-        {% elif state.checked %}geprüft am {{ state.checked|date:"d.m.Y H:i" }}{% if state.ahead %} <span class="st unk">Zeitpunkt in der Zukunft, wird vor dem Schließen wiederholt</span>{% elif state.old %} <span class="st unk">älter als 60 Minuten, wird vor dem Schließen wiederholt</span>{% endif %}
+        {% elif state.checked %}geprüft am {{ state.checked|date:"d.m.Y H:i" }}{% if state.ahead %} <span class="st unk">Zeitpunkt in der Zukunft, zählt nicht; wird vor dem Schließen wiederholt</span>{% elif state.old %} <span class="st unk">älter als 60 Minuten, wird vor dem Schließen wiederholt</span>{% endif %}
         {% else %}<span class="st unk">? noch nicht geprüft</span>{% endif %}
       </li>{% endfor %}
     </ul>

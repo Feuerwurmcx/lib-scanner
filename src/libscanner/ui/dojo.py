@@ -55,6 +55,11 @@ class DojoFinding:
     false_p: bool
     out_of_scope: bool
 
+    def marked_as(self, reason: str) -> bool:
+        """Is what a closing for ``reason`` sets besides "not active" set?"""
+        flag = _REASON_FLAGS.get(reason)
+        return not flag or getattr(self, flag)
+
 
 @dataclass(frozen=True)
 class CloseResult:
@@ -188,7 +193,6 @@ class DojoClient:
                 "Stand unklar: Ob das Finding geschlossen ist, ließ sich nicht "
                 "prüfen. %s%s Sieh in DefectDojo nach, bevor du es erneut "
                 "versuchst." % (exc, sent)), unclear=True, token_refused=exc.status == 401)
-        flag = _REASON_FLAGS.get(reason)
         if state.active:
             message = "Das Finding ist noch aktiv." + sent
             if failure and failure.status and 300 <= failure.status < 400:
@@ -199,7 +203,7 @@ class DojoClient:
                 "Stand unklar: %s Der Kommentar kann trotzdem schon gespeichert sein und "
                 "das Schließen noch wirksam werden. Sieh in DefectDojo "
                 "nach, bevor du es erneut versuchst." % message), unclear=True)
-        if flag and not getattr(state, flag):
+        if not state.marked_as(reason):
             return CloseResult(False, (
                 "Das Finding ist nicht mehr aktiv, aber nicht als %s markiert. "
                 "Prüfe es in DefectDojo.%s" % (reason, sent)))
@@ -263,8 +267,9 @@ class DojoClient:
             failure = _RequestFailed(self._http_message(exc, post, deadline), exc.code)
             exc.close()
         except Exception as exc:
-            failure = _RequestFailed(self._connection_message(exc),
-                                     connected=getattr(request, "connected", False))
+            connected = getattr(request, "connected", False)
+            failure = _RequestFailed(self._connection_message(exc, connected),
+                                     connected=connected)
         raise failure  # outside the except blocks, so that nothing is chained
 
     def _http_message(self, error: urllib.error.HTTPError, post: bool,
@@ -301,18 +306,14 @@ class DojoClient:
             return ""
         return " auf %s" % self._clean(target)[:_MAX_ERROR_TEXT] if target else ""
 
-    def _connection_message(self, error: Exception) -> str:
+    def _connection_message(self, error: Exception, connected: bool) -> str:
         reason = getattr(error, "reason", error)
         if isinstance(reason, TimeoutError):
             return "DefectDojo hat nicht rechtzeitig geantwortet."
-        # urllib wraps what fails while connecting and sending in URLError;
-        # what fails while waiting for or reading the answer comes as it is.
-        if isinstance(error, urllib.error.URLError):
-            what = "Keine Verbindung zu DefectDojo"
-        else:
-            what = "Die Verbindung zu DefectDojo ist abgebrochen"
-        return "%s: %s" % (what,
-            self._clean(str(reason))[:_MAX_ERROR_TEXT] or type(reason).__name__)
+        what = ("Die Verbindung zu DefectDojo ist abgebrochen" if connected
+                else "Keine Verbindung zu DefectDojo")
+        text = self._clean(str(reason))[:_MAX_ERROR_TEXT] or type(reason).__name__
+        return "%s: %s%s" % (what, text, "" if text.endswith((".", "!", "?")) else ".")
 
     def _clean(self, text: str) -> str:
         return text.replace(self._token, "***")

@@ -12,6 +12,7 @@ urlpatterns = [
     path("findings/pruefen/", views.check_now, name="pruefen"),
     path("findings/schliessen/", views.close, name="schliessen"),
     path("verlauf/", views.verlauf, name="verlauf"),
+    path("verlauf/aktualisieren/", views.refresh_history, name="verlauf_neu"),
     path("einstellungen/", views.einstellungen, name="einstellungen"),
     path("einstellungen/adresse/", views.save_address, name="adresse"),
     path("einstellungen/produkt/", views.choose_product, name="produkt"),

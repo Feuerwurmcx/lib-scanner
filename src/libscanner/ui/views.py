@@ -1,4 +1,4 @@
-"""The pages. The history is a placeholder for now."""
+"""The pages."""
 import ipaddress
 import urllib.parse
 
@@ -25,6 +25,7 @@ _SWITCHED = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts gespeicher
 _BUSY = "Es läuft schon ein Vorgang."
 _SWITCHED_CHECK = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts geprüft."
 _SWITCHED_CLOSE = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts geschlossen."
+_SWITCHED_HISTORY = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts abgefragt."
 _NO_REPORT = ("Diesen Bericht gibt es für das gewählte Produkt nicht. Es wurde nichts "
               "geschlossen.")
 _VERDICT_NAMES = {"nicht_im_image": "Nicht im Image", "nie_angefasst": "Nie angefasst",
@@ -113,11 +114,14 @@ def _runs_page(request, run_form=None, report_form=None, error=""):
             Prefetch("reports", Report.objects.order_by("-pk"))))
         for run in runs:
             run.shown_reports = [(r, _verdicts(r)) for r in run.reports.all()]
+        last_job = product.jobs.filter(kind__in=("lauf", "bericht")).order_by("-pk").first()
         context.update(
             targets=targets, valid_runs=valid, runs=runs, run_form=run_form,
             report_form=report_form,
             # a page is reloaded when a job ends; what went wrong must be on it
-            last_job=product.jobs.filter(kind__in=("lauf", "bericht")).order_by("-pk").first())
+            last_job=last_job,
+            history_problem=(last_job.message if last_job and last_job.status == Job.DONE
+                             and services.REFRESH_FAILED in last_job.message else ""))
         _add_unfinished_check(product, context)
     return render(request, "ui/laeufe.html", context)
 
@@ -168,10 +172,6 @@ def new_report(request):
     except jobs.Busy:
         return _runs_page(request, report_form=form, error=_BUSY)
     return redirect("laeufe")
-
-
-def _placeholder(request, title):
-    return render(request, "ui/placeholder.html", {"title": title})
 
 
 # --- findings ---------------------------------------------------------------------
@@ -311,9 +311,37 @@ def close(request):
     return _back_to_findings(request)
 
 
+# --- history ----------------------------------------------------------------------
+
+def _history_page(request, error=""):
+    """Asks neither DefectDojo nor the cluster."""
+    product = Config.load().product
+    context = {"product": product, "error": error,
+               "job": Job.objects.filter(status=Job.RUNNING).first(),
+               "poll": request.method != "POST"}
+    if product:
+        page, orders = services.history(product, request.GET.get("seite"))
+        context.update(page=page, orders=orders, problem=services.refresh_problem(product),
+                       can_refresh=services.has_closures_to_ask(product))
+    return render(request, "ui/verlauf.html", context)
+
+
 @require_safe
 def verlauf(request):
-    return _placeholder(request, "Verlauf")
+    return _history_page(request)
+
+
+@require_POST
+def refresh_history(request):
+    product = _current_product(request)
+    if not product:
+        return _history_page(request, error=_SWITCHED_HISTORY)
+    if services.has_closures_to_ask(product):
+        try:
+            services.start_refresh(product)
+        except jobs.Busy:
+            return _history_page(request, error=_BUSY)
+    return redirect("verlauf")
 
 
 # --- settings --------------------------------------------------------------------

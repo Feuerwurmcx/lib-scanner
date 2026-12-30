@@ -1,4 +1,5 @@
 import http.client
+import http.client
 import socket
 import time
 import traceback
@@ -394,6 +395,18 @@ def test_no_server():
     result = api.close("7", "Behoben", NOTE)
     assert (result.ok, result.unclear) == (False, False)
     assert result.message.startswith("Nicht geschlossen. Keine Verbindung")
+
+
+def test_a_connection_that_breaks_while_sending_is_not_called_no_connection(fake, monkeypatch):
+    def broken(connection, data):
+        if connection.sock is None:
+            connection.connect()
+        raise BrokenPipeError("Broken pipe")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "send", broken)
+    with pytest.raises(DojoError) as error:
+        client(fake).products()
+    assert str(error.value) == "Die Verbindung zu DefectDojo ist abgebrochen: Broken pipe."
 
 
 @pytest.mark.parametrize("wire", [b"", b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"])

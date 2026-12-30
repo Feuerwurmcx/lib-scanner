@@ -336,6 +336,34 @@ def test_a_check_from_the_future_does_not_hide_the_notice(client, cluster):
         assert "Umgebungsprüfung ist nicht fertig geworden" in page
 
 
+FUTURE = "Prüfung mit einer Zeit in der Zukunft, zählt nicht"
+
+
+@pytest.mark.django_db
+def test_a_future_check_behind_a_job_is_called_that_and_not_the_one_that_counts(client, cluster):
+    product = make_product()
+    cluster.pods = [FakePod("web-1")]
+    _older_check(product, minutes=-600)
+    _aborted(product, "pruefung")
+
+    for page in _pages(client):
+        assert "dev: %s" % FUTURE in page and "es zählt weiter" not in page
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("kind", ["bericht", "pruefung"])
+def test_a_clock_set_back_after_a_good_check_is_no_unfinished_one(client, cluster, kind):
+    product = make_product()
+    cluster.pods = [FakePod("web-1")]
+    _older_check(product, minutes=-600)
+    Job.objects.create(product=product, kind=kind, status=Job.DONE)
+
+    runs, findings = _pages(client)
+    for page in (runs, findings):
+        assert "nicht fertig" not in page and "es zählt weiter" not in page
+    assert "Zeitpunkt in der Zukunft, zählt nicht" in findings
+
+
 @pytest.mark.django_db
 def test_a_report_from_the_future_is_not_the_one_of_a_failed_job(client, cluster):
     product = make_product()

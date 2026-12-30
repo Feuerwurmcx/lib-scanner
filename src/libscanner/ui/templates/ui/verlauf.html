@@ -1,0 +1,65 @@
+{% extends "ui/base.html" %}
+{% block title %}Verlauf{% endblock %}
+{% block content %}
+<h1>Verlauf</h1>
+<p class="lead">Was du geschlossen hast und ob DefectDojo es wieder geöffnet hat.</p>
+{% include "ui/_job.html" %}
+{% if error %}<div class="card pad error" role="alert">{{ error }}</div>{% endif %}
+{% if problem %}<div class="card pad warn message" role="alert">{{ problem }}</div>{% endif %}
+
+{% if not product %}
+<div class="card empty">Wähle zuerst in den <a href="{% url 'einstellungen' %}">Einstellungen</a> ein Produkt.</div>
+{% else %}
+{% if can_refresh %}<div class="card pad history">
+  <p class="dim">Der Stand wird mit jedem Bericht abgefragt.</p>
+  <form method="post" action="{% url 'verlauf_neu' %}">{% csrf_token %}
+    <input type="hidden" name="product" value="{{ product.pk }}">
+    <button class="btn">Stand aktualisieren</button>
+  </form>
+</div>{% endif %}
+
+{% for order in orders %}
+<section class="card order pad">
+  <h2>{{ order.created|date:"d.m.Y H:i" }}{% if order.reason %} · {{ order.reason }}{% endif %}</h2>
+  {% if order.comment %}<p class="comment message">{{ order.comment }}</p>{% endif %}
+  <ul class="entries">{% for entry in order.entries %}{% with row=entry.closure %}
+    <li class="entry{% if row.status == "uebersprungen" %} muted{% endif %}">
+      <div class="head">
+        <strong>{{ row.package|default:"ohne Paketangabe" }}</strong>
+        <a href="{{ entry.url }}" target="_blank" rel="noopener noreferrer">{{ row.vuln_id|default:"Finding in DefectDojo" }}</a>
+        {% if row.version %}<span class="mono">{{ row.version }}</span>{% endif %}
+        {% if row.status == "geschlossen" %}<span class="st ok">✓ geschlossen</span>
+        {% elif row.status == "wieder_offen" %}<span class="st unk">↻ wieder geöffnet</span>
+        {% elif row.status == "gesendet" %}<span class="st unk">? Ergebnis unbekannt</span>
+        {% elif row.status == "fehlgeschlagen" %}<span class="st bad">✗ fehlgeschlagen</span>
+        {% else %}<span class="st">– übersprungen</span>{% endif %}
+        {% if row.checked %}<span class="dim small">Stand vom {{ row.checked|date:"d.m.Y H:i" }}</span>{% endif %}
+      </div>
+      {% if row.message %}<p class="message small">{{ row.message }}</p>{% endif %}
+      {% if entry.superseded %}<p class="dim small">Gilt nicht mehr: Für dieses Finding gibt es einen neueren Eintrag.</p>
+      {% elif row.status == "wieder_offen" and row.reason == "Behoben" %}<p class="small">Der Scan sieht vermutlich noch ein altes Image.{% if entry.environments %} Geschlossen wurde aufgrund von: {% for env in entry.environments %}{{ env.tag }}: {{ env.text }}{% if not forloop.last %}; {% endif %}{% endfor %}.{% endif %}</p>
+      {% elif entry.resolvable %}<p class="small">DefectDojo kann noch daran arbeiten. Ist das Finding dann noch aktiv, gilt das Schließen ab {{ entry.resolvable|date:"H:i" }} Uhr als nicht wirksam: Aktualisiere den Stand ab dann noch einmal.</p>
+      {% elif row.status == "gesendet" %}<p class="small">„Stand aktualisieren“ klärt, was daraus geworden ist. Bis dahin lässt sich das Finding nicht erneut anhaken.</p>{% endif %}
+      <details><summary>Prüfergebnis</summary>
+        {% if not row.evidence %}<p class="dim">Kein Prüfergebnis: Zu diesem Eintrag wurde nichts entschieden.</p>
+        {% else %}
+        {% if not row.evidence.required %}<p class="dim">Für diesen Grund nicht nötig, nur zur Information.</p>{% endif %}
+        <p class="dim">Verglichene Version: {{ row.evidence.version|default_if_none:"keine" }}. Tags damals: {{ row.evidence.tags|join:", "|default:"keine" }}.{% if row.evidence.plain_tags %} Als „keine Umgebung“ behandelt: {{ row.evidence.plain_tags|join:", " }}.{% endif %}</p>
+        {% if entry.environments %}<dl>{% for env in entry.environments %}
+          <dt>{{ env.tag }}</dt><dd>{{ env.text }}{% if env.detail %}{% if env.state == "noch_da" %} in {% else %}: {% endif %}{{ env.detail }}{% endif %}{% if env.checked %} <span class="dim">(geprüft am {{ env.checked|date:"d.m.Y H:i" }})</span>{% endif %}{% if env.unreadable %}<div class="dim">nicht lesbar: {{ env.unreadable|join:", " }}</div>{% endif %}</dd>{% endfor %}
+        </dl>{% else %}<p class="dim">Kein Tag des Findings gehörte zu einer Umgebung.</p>{% endif %}
+        {% endif %}
+      </details>
+    </li>{% endwith %}{% endfor %}
+  </ul>
+</section>
+{% empty %}<div class="card empty">Noch nichts geschlossen.</div>
+{% endfor %}
+
+{% if page.paginator.num_pages > 1 %}<nav class="pages" aria-label="Seiten">
+  {% if page.has_previous %}<a href="?seite={{ page.previous_page_number }}">Neuere</a>{% endif %}
+  <span class="dim">Seite {{ page.number }} von {{ page.paginator.num_pages }}</span>
+  {% if page.has_next %}<a href="?seite={{ page.next_page_number }}">Ältere</a>{% endif %}
+</nav>{% endif %}
+{% endif %}
+{% endblock %}

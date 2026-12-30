@@ -9,6 +9,7 @@
   <strong>{% if last_job.kind == "bericht" %}Der letzte Bericht ist nicht entstanden.{% else %}Der letzte Lauf ist fehlgeschlagen.{% endif %}</strong>
   <p class="message">{{ last_job.message }}</p>
 </div>{% endif %}
+{% if history_problem %}<div class="card pad warn message" role="alert">{{ history_problem }}</div>{% endif %}
 {% include "ui/_unfinished.html" %}
 
 {% if not product %}
