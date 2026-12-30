@@ -1,4 +1,4 @@
-"""Command line: ``lib-scanner report`` (more sub-commands follow)."""
+"""Command line: ``lib-scanner report``, ``collect`` and ``ui``."""
 import argparse
 import http.client
 import math
@@ -34,6 +34,16 @@ def _percent(text: str) -> float:
     return value
 
 
+def _port(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("keine ganze Zahl: %r" % text)
+    if not 0 <= value <= 65535:
+        raise argparse.ArgumentTypeError("muss eine Zahl von 0 bis 65535 sein: %r" % text)
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="lib-scanner")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
@@ -54,6 +64,11 @@ def _build_parser() -> argparse.ArgumentParser:
     col.add_argument("--out", required=True, metavar="DIR")
     col.add_argument("--kubectl", default="kubectl", metavar="PFAD")
     col.add_argument("--context", metavar="K")
+    web = sub.add_parser("ui", help="lokale Oberfläche im Browser starten")
+    web.add_argument("--data", default="~/.lib-scanner", metavar="DIR")
+    web.add_argument("--port", type=_port, default=8642, metavar="N")
+    web.add_argument("--no-browser", action="store_true")
+    web.add_argument("--kubectl", default="kubectl", metavar="PFAD")
     return parser
 
 
@@ -120,6 +135,13 @@ def _collect(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _ui(args: argparse.Namespace) -> int:
+    # imported here: collect and report must not load the web interface
+    from libscanner.ui.start import run_ui
+
+    return run_ui(args.data, args.port, not args.no_browser, args.kubectl)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_parser()
     try:
@@ -133,6 +155,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _report(args)
     if args.command == "collect":
         return _collect(args)
+    if args.command == "ui":
+        return _ui(args)
     return EXIT_ERROR  # pragma: no cover
 
 
