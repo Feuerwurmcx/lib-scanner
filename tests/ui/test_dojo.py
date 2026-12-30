@@ -1,3 +1,4 @@
+import http.client
 import socket
 import time
 import traceback
@@ -219,7 +220,7 @@ def test_timeout_after_close_counts_as_closed(fake):
 def test_timeout_before_close_is_not_success(fake):
     fake.stall = "before"
     result = client(fake, timeout=0.3).close("7", "Behoben", NOTE)
-    assert result.ok is False
+    assert (result.ok, result.unclear) == (False, True)
     assert "noch aktiv" in result.message and "nicht rechtzeitig" in result.message
     assert fake.notes == {}
     assert len(posts(fake)) == 1
@@ -261,9 +262,9 @@ MAY_STILL_HAPPEN = (
 def test_server_error_on_close_is_read_back(fake, status):
     fake.status["close"] = status
     result = client(fake).close("7", "Behoben", NOTE)
-    assert result.ok is False
+    assert (result.ok, result.unclear) == (False, True)
     assert result.message == (
-        "Nicht geschlossen: Das Finding ist noch aktiv. Beim Senden: DefectDojo "
+        "Stand unklar: Das Finding ist noch aktiv. Beim Senden: DefectDojo "
         "antwortet mit HTTP %d." % status) + MAY_STILL_HAPPEN
     assert fake.requests == ["POST /api/v2/findings/7/close/", "GET /api/v2/findings/7/"]
 
@@ -271,14 +272,15 @@ def test_server_error_on_close_is_read_back(fake, status):
 def test_success_answer_but_still_active_warns(fake):
     fake.close_ignored = True
     result = client(fake).close("7", "Behoben", NOTE)
+    assert result.unclear is True
     assert result.message == (
-        "Nicht geschlossen: Das Finding ist noch aktiv." + MAY_STILL_HAPPEN)
+        "Stand unklar: Das Finding ist noch aktiv." + MAY_STILL_HAPPEN)
 
 
 def test_redirect_does_not_suggest_a_stored_comment(fake):
     fake.redirect = {"close"}
     result = client(fake).close("7", "Behoben", NOTE)
-    assert "Kommentar" not in result.message
+    assert "Kommentar" not in result.message and result.unclear is False
 
 
 def test_close_that_trickles_is_given_up(fake):
@@ -388,8 +390,34 @@ def test_no_server():
     with pytest.raises(DojoError) as error:
         api.products()
     assert "Keine Verbindung" in str(error.value)
+    # nothing was sent, so there is nothing to be unclear about
     result = api.close("7", "Behoben", NOTE)
-    assert result.ok is False and "unklar" in result.message
+    assert (result.ok, result.unclear) == (False, False)
+    assert result.message.startswith("Nicht geschlossen. Keine Verbindung")
+
+
+@pytest.mark.parametrize("wire", [b"", b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"])
+def test_a_connection_lost_after_sending_is_unclear(fake, wire):
+    fake.wire["close"] = wire
+    result = client(fake).close("7", "Behoben", NOTE)
+    assert (result.ok, result.unclear) == (False, True)
+    assert "noch aktiv" in result.message and "abgebrochen" in result.message
+
+
+def test_a_failure_while_sending_is_unclear(fake, monkeypatch):
+    """urllib reports it like a failed connection, but something may have arrived."""
+    real = http.client.HTTPConnection.send
+
+    def broken(self, data):
+        if self.sock is None:
+            self.connect()
+        if data.startswith(b"POST"):
+            raise BrokenPipeError("weg")
+        return real(self, data)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "send", broken)
+    result = client(fake).close("7", "Behoben", NOTE)
+    assert (result.ok, result.unclear) == (False, True)
 
 
 # --- the token ---------------------------------------------------------------

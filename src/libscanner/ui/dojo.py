@@ -39,9 +39,13 @@ class DojoError(Exception):
 
 
 class _RequestFailed(DojoError):
-    def __init__(self, message: str, status: Optional[int] = None) -> None:
+    """``connected`` is False if nothing can have reached DefectDojo."""
+
+    def __init__(self, message: str, status: Optional[int] = None,
+                 connected: bool = True) -> None:
         super().__init__(message)
         self.status = status
+        self.connected = connected
 
 
 @dataclass(frozen=True)
@@ -54,8 +58,9 @@ class DojoFinding:
 
 @dataclass(frozen=True)
 class CloseResult:
-    """``unclear``: the request may have been carried out, but the finding could
-    not be read afterwards. ``token_refused``: HTTP 401, others would fail too."""
+    """``unclear``: the request may have been carried out or still be, but the
+    finding is active afterwards or could not be read. ``token_refused``: HTTP
+    401, others would fail too."""
 
     ok: bool
     message: str
@@ -68,12 +73,42 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # urllib then raises the 3xx answer as an HTTPError
 
 
+class _Noting:
+    """Notes on the request, as ``connected``, that its connection was established.
+
+    The URLError of urllib does not tell a failed connection from a failure while
+    sending, after which DefectDojo may have received the request.
+    """
+
+    def do_open(self, http_class, req, **http_conn_args):
+        def connection(host, **kwargs):
+            made = http_class(host, **kwargs)
+            connect = made.connect
+
+            def noting() -> None:
+                connect()
+                req.connected = True
+
+            made.connect = noting
+            return made
+
+        return super().do_open(connection, req, **http_conn_args)
+
+
+class _HTTPHandler(_Noting, urllib.request.HTTPHandler):
+    pass
+
+
+class _HTTPSHandler(_Noting, urllib.request.HTTPSHandler):
+    pass
+
+
 class DojoClient:
     def __init__(self, base_url: str, token: str, timeout: int = 60) -> None:
         self._base = checked_base(base_url)
         self._token = _checked_token(token)
         self._timeout = timeout
-        self._opener = urllib.request.build_opener(_NoRedirect)
+        self._opener = urllib.request.build_opener(_NoRedirect, _HTTPHandler, _HTTPSHandler)
 
     def products(self) -> List[Tuple[int, str]]:
         """``(id, name)`` of every product the token sees, sorted by name."""
@@ -137,7 +172,8 @@ class DojoClient:
                 json.dumps(body).encode("utf-8")))
         except _RequestFailed as exc:
             failure = exc
-        if failure and failure.status and 400 <= failure.status < 500:
+        if failure and (not failure.connected
+                        or failure.status and 400 <= failure.status < 500):
             return CloseResult(False, self._refusal(finding_id, failure),
                                token_refused=failure.status == 401)
         return self._read_back(finding_id, reason, failure)
@@ -154,15 +190,15 @@ class DojoClient:
                 "versuchst." % (exc, sent)), unclear=True, token_refused=exc.status == 401)
         flag = _REASON_FLAGS.get(reason)
         if state.active:
-            message = "Nicht geschlossen: Das Finding ist noch aktiv." + sent
-            redirected = failure and failure.status and 300 <= failure.status < 400
-            if not redirected:
-                # DefectDojo saves the note before the finding, and a proxy may
-                # give up (502, 504) while the backend is still working.
-                message += (" Der Kommentar kann trotzdem schon gespeichert sein und "
-                            "das Schließen noch wirksam werden. Sieh in DefectDojo "
-                            "nach, bevor du es erneut versuchst.")
-            return CloseResult(False, message)
+            message = "Das Finding ist noch aktiv." + sent
+            if failure and failure.status and 300 <= failure.status < 400:
+                return CloseResult(False, "Nicht geschlossen: " + message)
+            # DefectDojo saves the note before the finding, and a proxy may
+            # give up (502, 504) while the backend is still working.
+            return CloseResult(False, (
+                "Stand unklar: %s Der Kommentar kann trotzdem schon gespeichert sein und "
+                "das Schließen noch wirksam werden. Sieh in DefectDojo "
+                "nach, bevor du es erneut versuchst." % message), unclear=True)
         if flag and not getattr(state, flag):
             return CloseResult(False, (
                 "Das Finding ist nicht mehr aktiv, aber nicht als %s markiert. "
@@ -173,7 +209,7 @@ class DojoClient:
         return CloseResult(True, message)
 
     def _refusal(self, finding_id: str, failure: _RequestFailed) -> str:
-        """Why a close request answered with 4xx was not carried out."""
+        """Why a close request answered with 4xx, or never sent, was not carried out."""
         if failure.status != 404:
             return "Nicht geschlossen. %s" % failure
         try:
@@ -227,7 +263,8 @@ class DojoClient:
             failure = _RequestFailed(self._http_message(exc, post, deadline), exc.code)
             exc.close()
         except Exception as exc:
-            failure = _RequestFailed(self._connection_message(exc))
+            failure = _RequestFailed(self._connection_message(exc),
+                                     connected=getattr(request, "connected", False))
         raise failure  # outside the except blocks, so that nothing is chained
 
     def _http_message(self, error: urllib.error.HTTPError, post: bool,

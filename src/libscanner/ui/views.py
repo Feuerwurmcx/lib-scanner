@@ -207,6 +207,7 @@ def _shown_rows(data, verdict):
         locked = sum(1 for f in row.findings if f.lock)
         row.locked = ("" if not locked else "gesperrt" if locked == len(row.findings)
                       else "%d von %d gesperrt" % (locked, len(row.findings)))
+        row.unknown = sum(1 for f in row.findings if f.sent)
         row.cells = [(state.tag, row.results.get(state.tag)) for state in data.environments]
         for finding in row.findings:
             finding.severity_class = finding.severity if finding.severity in SEVERITIES else ""

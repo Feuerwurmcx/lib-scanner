@@ -102,10 +102,11 @@ def test_five_verdicts_as_filter_without_what_was_closed_since(client):
 
     tabs = re.search(r'<nav class="tabs".*?</nav>', page, re.S).group(0)
     assert re.findall(r'class="v-(\w+)', tabs) == list(reversed(VERDICTS))
-    assert re.findall(r"<b>(\d+)</b>", tabs) == ["3", "0", "0", "0", "1"]
-    assert "<h1>4 offene Findings</h1>" in page
-    assert set(_boxes(page)) == {"3", "4", "5"}
-    assert "2 Findings wurden seit diesem Bericht geschlossen oder abgeschickt" in page
+    assert re.findall(r"<b>(\d+)</b>", tabs) == ["4", "0", "0", "0", "1"]
+    assert "<h1>5 offene Findings</h1>" in page
+    assert set(_boxes(page)) == {"2", "3", "4", "5"}
+    assert "1 Finding wurde seit diesem Bericht geschlossen und ist hier ausgeblendet" in page
+    assert "1 Ergebnis unbekannt" in _package_rows(page)[0]  # also while it is folded
 
 
 def test_a_closure_from_before_the_report_leaves_the_finding(client):

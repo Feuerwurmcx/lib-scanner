@@ -60,6 +60,7 @@ nav a.on{color:var(--ink);font-weight:600;border-color:var(--strong)}
 input:not([type=checkbox]):not([type=radio]),select,textarea{padding:.48rem .65rem;border:1px solid var(--line);border-radius:8px;background:var(--soft)}
 .forms input,.forms select{width:100%}
 input[type=checkbox],input[type=radio]{width:17px;height:17px;accent-color:var(--strong);vertical-align:middle;cursor:pointer}
+input[type=checkbox]:disabled{cursor:not-allowed}
 
 /* Tables: wrap them in <div class="card scroll"> */
 .scroll{overflow-x:auto}
@@ -181,7 +182,9 @@ tr.fi p+p,tr.fi div+div{margin-top:.15rem}
 .envs dl{display:grid;grid-template-columns:auto 1fr;gap:.1rem .8rem;padding-left:1.7rem}
 .envs dt{color:var(--dim)}
 .locked{color:var(--bad)}
-tr.pk .locked{font-size:.8rem;white-space:nowrap}
+.unknown{color:var(--unk)}
+tr.pk .locked,tr.pk .unknown{font-size:.8rem}
+tr.pk .locked{white-space:nowrap}
 .locks{max-height:7.5rem;overflow-y:auto;margin:.5rem 0 0;padding-left:1.1rem;font-size:.85rem;color:var(--bad);overflow-wrap:anywhere}
 .close .msg.bad{margin-top:.7rem}
 .close .note{margin-top:.5rem;font-size:.85rem;color:var(--dim)}

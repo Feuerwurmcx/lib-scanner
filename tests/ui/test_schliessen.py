@@ -131,6 +131,7 @@ def test_the_other_reasons_need_no_check(job_db, client, dojo, cluster, reason, 
     row = Closure.objects.get()
     assert row.status == Closure.CLOSED
     assert row.evidence["required"] is False
+    assert (row.evidence["tags"], row.evidence["plain_tags"]) == (["dev", "unbekannt"], [])
     assert row.evidence["environments"]["dev"]["state"] == "noch_da"
     assert not cluster.calls
 
@@ -244,6 +245,29 @@ def test_a_check_that_gets_too_old_meanwhile_locks(job_db, client, dojo, cluster
     assert dojo.notes == {1: [COMMENT]} and not cluster.calls
 
 
+def test_a_check_from_the_future_is_repeated(job_db, client, dojo, cluster):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW, age=-600)
+    cluster.pods = [FakePod("web-1", [FakeContainer(
+        rpm=[{"name": "python313", "version": "3.13.15", "release": "1.1"}])])]
+    assert "Zeitpunkt in der Zukunft" in _page(client)
+    _close(client, report, ["1"])
+
+    assert cluster.calls and not _posts(dojo)
+    assert _rows() == {"1": (Closure.SKIPPED, "läuft noch in dev")}
+
+
+def test_a_check_from_the_future_locks_if_the_new_one_was_not_stored(job_db, client, dojo,
+                                                                     cluster, monkeypatch):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW, age=-600)
+    monkeypatch.setattr(services, "_store_check", lambda *args: None)
+    _close(client, report, ["1"])
+
+    assert _rows()["1"][0] == Closure.SKIPPED and "Zukunft" in _rows()["1"][1]
+    assert not _posts(dojo)
+
+
 def test_a_tag_that_is_not_classified_locks(job_db, client, dojo):
     product, report = _setup(dojo, [["dev", "beispiel-modul"], ["dev", "neu"]])
     _check(_env(product, "dev"), rpm=NEW)
@@ -252,6 +276,10 @@ def test_a_tag_that_is_not_classified_locks(job_db, client, dojo):
 
     assert _rows()["1"][0] == Closure.CLOSED
     assert _rows()["2"] == (Closure.SKIPPED, "Tag neu ist nicht eingeordnet")
+    evidence = Closure.objects.get(finding_id="1").evidence
+    assert evidence["tags"] == ["dev", "beispiel-modul"]
+    assert evidence["plain_tags"] == ["beispiel-modul"]
+    assert evidence["version"] == "3.13.16"
 
 
 # --- the finding has changed -------------------------------------------------------
@@ -260,6 +288,7 @@ def test_a_tag_that_is_not_classified_locks(job_db, client, dojo):
     ({"active": False}, "nicht mehr aktiv"),
     ({"title": "CVE-BEISPIEL-1 | app | rpm/libcurl4:3.13.16"}, "rpm/libcurl4 3.13.16"),
     ({"title": "CVE-BEISPIEL-1 | app | rpm/python313:3.13.17"}, "rpm/python313 3.13.17"),
+    ({"title": "CVE-BEISPIEL-1 | app | rpm/python313:1:3.13.16"}, "rpm/python313 1:3.13.16"),
     ({"title": "Ohne Paket"}, "ohne Paketangabe"),
     ({"title": "CVE-BEISPIEL-1 | app | pypi/python313:3.13.16"}, "pypi/python313 3.13.16")])
 @pytest.mark.parametrize("reason", ["Behoben", "False Positive"])
@@ -385,12 +414,26 @@ def test_one_that_fails_does_not_stop_the_others(job_db, client, dojo):
     job = _close(client, report, ["1", "2", "3"])
 
     assert job.status == Job.DONE and dojo.notes == {1: [COMMENT], 3: [COMMENT]}
-    assert [s for s, _ in _rows().values()] == [Closure.CLOSED, Closure.FAILED, Closure.CLOSED]
+    # it may have been carried out all the same
+    assert [s for s, _ in _rows().values()] == [Closure.CLOSED, Closure.SENT, Closure.CLOSED]
     assert "HTTP 500" in _rows()["2"][1]
     assert len(_posts(dojo)) == 3  # nothing twice
     page = client.get("/findings/").content.decode()
-    assert set(_boxes(page)) == {"2"}
-    assert "2 geschlossen" in page and "1 fehlgeschlagen" in page and "HTTP 500" in page
+    assert set(_boxes(page)) == {"2"} and " disabled" in _boxes(page)["2"]
+    assert "2 geschlossen" in page and "1 unklar, in DefectDojo nachsehen" in page
+
+
+def test_a_refused_one_stays_in_the_list_to_be_tried_again(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev"], ["dev"]])
+    _check(_env(product, "dev"), rpm=NEW)
+    dojo.before = lambda kind, i: dojo.status.update(close=403 if i == 1 else 400)
+    _close(client, report, ["1", "2"])
+
+    assert {s for s, _ in _rows().values()} == {Closure.FAILED}
+    page = client.get("/findings/").content.decode()
+    assert set(_boxes(page)) == {"1", "2"} and "2 fehlgeschlagen" in page
+    assert " disabled" not in "".join(_boxes(page).values())
+    assert "Zuletzt nicht geschlossen" in page and "Schreibrecht" in page
 
 
 def test_an_unclear_result_stays_sent(job_db, client, dojo):
@@ -412,16 +455,50 @@ def test_an_unclear_result_stays_sent(job_db, client, dojo):
     assert "1 unklar, in DefectDojo nachsehen" in page and "Stand unklar" in page
 
 
-def test_an_unclear_one_is_not_sent_again_for_the_same_report(job_db, client, dojo):
-    """From a tab that still shows it. DefectDojo says it is active."""
-    product, report = _setup(dojo)
+@pytest.mark.parametrize("days", [-2, 0, 2])  # whatever the clock said
+def test_an_unclear_one_is_shown_but_never_sent_again(job_db, client, dojo, days):
+    product, report = _setup(dojo, [["dev"], ["dev"]])
     _check(_env(product, "dev"), rpm=NEW)
-    Closure.objects.create(product=product, finding_id="1", status=Closure.SENT)
-    _close(client, report, ["1"])
+    other = make_product(url=dojo.url, dojo_id=2, name="zweite", chosen=False)
+    Closure.objects.create(product=other, finding_id="2", status=Closure.SENT)
+    Closure.objects.create(product=product, finding_id="1", status=Closure.SENT,
+                           message="Stand <unklar>")
+    Closure.objects.update(created=timezone.now() + timedelta(days=days))
+    page = client.get("/findings/").content.decode()
 
-    assert not _posts(dojo)
-    row = Closure.objects.latest("pk")
-    assert row.status == Closure.SKIPPED and "schon abgeschickt" in row.message
+    boxes = _boxes(page)
+    assert set(boxes) == {"1", "2"}
+    assert " disabled" in boxes["1"] and " disabled" not in boxes["2"]
+    detail = page[page.index(boxes["1"]):page.index(boxes["2"])]
+    assert "Ergebnis unbekannt" in detail and "Stand &lt;unklar&gt;" in detail
+    assert detail.count('href="%s/finding/1"' % dojo.url) == 2 and 'href="/verlauf/"' in detail
+    assert "ausgeblendet" not in page
+
+    _close(client, report, ["1", "2"])  # from a tab that is older than the row
+    assert dojo.notes == {2: [COMMENT]}
+    row = Closure.objects.filter(finding_id="1").latest("pk")
+    assert row.status == Closure.SKIPPED and "Ergebnis unbekannt" in row.message
+
+
+def test_a_refused_form_does_not_tick_an_unclear_one(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev"], ["dev"]])
+    Closure.objects.create(product=product, finding_id="1", status=Closure.SENT)
+    boxes = _boxes(_post(client, report, ["1", "2"], comment="").content.decode())
+
+    assert " checked" not in boxes["1"] and " checked" in boxes["2"]
+
+
+@pytest.mark.parametrize("days", [-2, 2])
+def test_a_closed_one_with_a_wrong_date_is_kept_by_defectdojo(job_db, client, dojo, days):
+    """With the clock changed it is in the list again; DefectDojo knows better."""
+    product, report = _setup(dojo)
+    dojo.findings[1]["active"] = False
+    Closure.objects.create(product=product, finding_id="1", status=Closure.CLOSED)
+    Closure.objects.update(created=timezone.now() + timedelta(days=days))
+    assert set(_boxes(client.get("/findings/").content.decode())) == {"1"}
+    _close(client, report, ["1"], "False Positive")
+
+    assert not _posts(dojo) and "nicht mehr aktiv" in Closure.objects.latest("pk").message
 
 
 def test_an_unexpected_error_before_sending_concerns_one_finding(job_db, client, dojo, capsys,
@@ -690,6 +767,26 @@ def test_the_summary_names_all_results_until_the_next_report(job_db, client, doj
     assert "2 übersprungen" in _page(client)
     _report(product, [_finding(2)])
     assert "2 übersprungen" not in _page(client)
+
+
+def test_a_report_from_the_future_does_not_hide_the_summary(job_db, client, dojo):
+    product, report = _setup(dojo)
+    type(report).objects.update(created=timezone.now() + timedelta(hours=10))
+    _close(client, report, ["1"], "False Positive")
+
+    assert "1 geschlossen" in _page(client)
+
+
+def test_more_than_a_thousand_ticks_arrive(db, client, dojo, monkeypatch):
+    ids = [str(n) for n in range(1100)]
+    product = make_product(url=dojo.url)
+    report = _report(product, [_finding(n) for n in ids])
+    started = []
+    monkeypatch.setattr(services, "start_closing", lambda *args: started.append(args))
+    response = client.post(CLOSE, {"product": product.pk, "bericht": report.pk, "finding": ids,
+                                   "grund": "False Positive", "kommentar": COMMENT})
+
+    assert response.status_code == 302 and started == [(report, ids, "False Positive", COMMENT)]
 
 
 def test_the_summary_is_the_one_of_the_last_closing(job_db, client, dojo):

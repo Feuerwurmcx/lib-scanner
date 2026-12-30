@@ -62,8 +62,19 @@ if (bar) {
   // A refused form comes back with its ticks, reason and comment.
   const restored = reasons.find((radio) => radio.checked);
   let chosen = restored ? restored.value : "";   // the reason the user picked, "" if none
-  let typed = comment.value.trim() !== "";       // the comment is the user's own
   let sending = false;                           // the form is on its way
+
+  const suggestion = () => {
+    const lines = reasons[0].checked
+      ? boxes.filter((box) => box.checked).map((box) => box.dataset.suggestion) : [];
+    return [...new Set(lines.filter(Boolean))].join("\n");
+  };
+  // Is the comment the user's own? A suggestion that came back must still follow the ticks.
+  let typed = !["", suggestion()].includes(comment.value.trim());
+
+  // What the box of a package stands for; one whose result is unknown cannot be ticked.
+  const boxesOf = (group) => Array.from(
+    group.querySelectorAll('input[name="finding"]')).filter((box) => !box.disabled);
 
   const plural = (n, one, many) => n === 1 ? "1 " + one : n + " " + many;
 
@@ -73,7 +84,7 @@ if (bar) {
     for (const group of groups) {
       const all = group.querySelector("input[data-package]");
       if (!all) continue;
-      const own = Array.from(group.querySelectorAll('input[name="finding"]'));
+      const own = boxesOf(group);
       const n = own.filter((box) => box.checked).length;
       all.checked = n > 0 && n === own.length;
       all.indeterminate = n > 0 && n < own.length;
@@ -99,10 +110,7 @@ if (bar) {
     const wanted = chosen || "Behoben";
     for (const radio of reasons) radio.checked = !radio.disabled && radio.value === wanted && ticked.length > 0;
 
-    if (!typed) {
-      const suggestions = fixed.checked ? ticked.map((box) => box.dataset.suggestion) : [];
-      comment.value = [...new Set(suggestions.filter(Boolean))].join("\n");
-    }
+    if (!typed) comment.value = suggestion();
     document.getElementById("close-count").textContent = ticked.length
       ? plural(ticked.length, "Finding", "Findings") + " aus " + plural(packages, "Zeile", "Zeilen")
       : "";
@@ -127,16 +135,14 @@ if (bar) {
       for (const row of rows) row.hidden = !open;
     };
     button.disabled = false;
-    group.querySelector("input[data-package]").disabled = false;
+    group.querySelector("input[data-package]").disabled = !boxesOf(group).length;
     button.addEventListener("click", () => show(button.getAttribute("aria-expanded") !== "true"));
     show(group.querySelector('input[name="finding"]:checked') !== null);
   }
   document.addEventListener("change", (event) => {
     const target = event.target;
     if (target.matches("input[data-package]")) {
-      for (const box of target.closest("tbody").querySelectorAll('input[name="finding"]')) {
-        box.checked = target.checked;
-      }
+      for (const box of boxesOf(target.closest("tbody"))) box.checked = target.checked;
     } else if (target.name === "grund") {
       chosen = target.value;
     } else if (target.name !== "finding") {

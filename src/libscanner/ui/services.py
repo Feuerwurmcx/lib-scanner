@@ -17,7 +17,7 @@ from libscanner.collect import collect
 from libscanner.findings import Finding
 from libscanner.report import DEFAULT_THRESHOLD, report_of
 from libscanner.rundir import InvalidRun, load_run
-from libscanner.verdict import normalize_name, normalize_version
+from libscanner.verdict import normalize_name
 from libscanner.ui import clients, jobs
 from libscanner.ui.cluster import ClusterReader, PackageSet, Target
 from libscanner.ui.dojo import REASONS, CloseResult, DojoError, DojoFinding
@@ -351,7 +351,13 @@ class EnvState:
 
     @property
     def old(self) -> bool:
-        return self.checked is not None and timezone.now() - self.checked > CHECK_MAX_AGE
+        """Older than allowed, or of an unknown age: the clock was changed since."""
+        return self.checked is not None and not (
+            timedelta(0) <= timezone.now() - self.checked <= CHECK_MAX_AGE)
+
+    @property
+    def ahead(self) -> bool:
+        return self.checked is not None and self.checked > timezone.now()
 
     def result(self, kind: Optional[str], name: Optional[str],
                version: Optional[str]) -> EnvResult:
@@ -378,10 +384,9 @@ def latest_sets(environment: Environment
 
 def has_report(job: Job) -> bool:
     """Did this job of kind "bericht" store its report? Only one job runs at a time."""
-    reports = Report.objects.filter(run__product=job.product_id, created__gte=job.started)
-    if job.finished:
-        reports = reports.filter(created__lte=job.finished)
-    return reports.exists()
+    return Report.objects.filter(
+        run__product=job.product_id, created__gte=job.started,
+        created__lte=job.finished or timezone.now()).exists()
 
 
 @dataclass
@@ -404,7 +409,7 @@ def unfinished_check(product: Product,
                 if j.kind != "bericht" or j.status == Job.DONE or has_report(j)), None)
     if job is None:
         return None
-    behind = [s for s in states if s.checked is None or s.checked < job.started]
+    behind = [s for s in states if s.checked is None or s.checked < job.started or s.ahead]
     # after a good job an environment without a check was added since: nothing is missing
     if job.status == Job.DONE and not job.message:
         behind = [s for s in behind if s.checked]
@@ -426,6 +431,8 @@ class FindingRow:
     suggestion: str  # comment for "Behoben", "" if there is none
     note: str = ""
     grade: str = ""
+    sent: bool = False  # sent before, and nobody knows with what result
+    sent_message: str = ""
 
 
 @dataclass
@@ -448,7 +455,7 @@ class PackageRow:
 class FindingsData:
     rows: List[PackageRow]
     environments: List[EnvState]  # in the order they were created
-    left_out: int  # findings closed since the report
+    left_out: int  # findings closed since the report; those only sent stay
 
 
 def finding_url(product: Product, finding_id: str) -> str:
@@ -456,11 +463,17 @@ def finding_url(product: Product, finding_id: str) -> str:
     return "%s/finding/%s" % (product.dojo_url, urllib.parse.quote(finding_id, safe=""))
 
 
-def _sent_since(report: Report):
-    """Closures sent since the report: their findings are not offered again, and
-    not sent again either. DefectDojo may not know better yet."""
+def _closed_since(report: Report):
+    """Closures since the report. One that a changed clock has misdated is not
+    among them; then only DefectDojo says that the finding is closed."""
     return report.run.product.closures.filter(
-        status__in=(Closure.CLOSED, Closure.SENT), created__gt=report.created)
+        status=Closure.CLOSED, created__gt=report.created, created__lte=timezone.now())
+
+
+def _unresolved(product: Product):
+    """Closures sent with an unknown result, of any time: until that is known,
+    their findings must not be sent again."""
+    return product.closures.filter(status=Closure.SENT)
 
 
 def findings_of(report: Report) -> FindingsData:
@@ -471,7 +484,8 @@ def findings_of(report: Report) -> FindingsData:
               product.environments.order_by("pk").prefetch_related("targets")]
     environments = [s.tag for s in states]
     plain = {p.tag for p in product.plain_tags.all()}
-    closed = set(_sent_since(report).values_list("finding_id", flat=True))
+    closed = set(_closed_since(report).values_list("finding_id", flat=True))
+    unresolved = dict(_unresolved(product).order_by("pk").values_list("finding_id", "message"))
 
     rows, known = [], {}  # known: (kind, name, version) -> results by environment
     by_key = {}  # type: Dict[tuple, Tuple[PackageRow, List[dict]]]
@@ -510,7 +524,9 @@ def findings_of(report: Report) -> FindingsData:
                 title=entry["title"], tags=entry["tags"], evidence=entry["beleg"],
                 url=finding_url(product, entry["finding_id"]),
                 lock=lock_reason(entry["tags"], environments, plain, own),
-                suggestion=suggestion, note=entry["hinweis"], grade=entry["beleg_guete"]))
+                suggestion=suggestion, note=entry["hinweis"], grade=entry["beleg_guete"],
+                sent=entry["finding_id"] in unresolved,
+                sent_message=unresolved.get(entry["finding_id"], "")))
     return FindingsData(rows, states, left_out)
 
 
@@ -522,6 +538,9 @@ def package_rows(report: Report) -> List[PackageRow]:
 
 _FIXED = REASONS[0]
 _TOO_OLD = "Die Prüfung ist inzwischen älter als 60 Minuten"
+_AHEAD = "Der Zeitpunkt der Prüfung liegt in der Zukunft"
+_UNRESOLVED = ("Ergebnis unbekannt: Das Finding wurde schon einmal abgeschickt. Sieh in "
+               "DefectDojo nach.")
 _NOT_REPEATED = ("Die wiederholte Prüfung wurde nicht gespeichert, oder die Umgebung wurde "
                  "inzwischen geändert")
 
@@ -546,8 +565,7 @@ def _difference(entry: dict, now: DojoFinding) -> str:
     after = tuple(_scrubbed([now.finding.type, now.finding.name, now.finding.version]))
 
     def key(kind, name, version):
-        return (kind, normalize_name(kind, name) if name else None,
-                normalize_version(kind, version) if version else None)
+        return (kind, normalize_name(kind, name) if name else None, version)
 
     if key(*before) == key(*after):
         return ""
@@ -647,7 +665,9 @@ class _Closing:
                 "detail": result.detail, "unreadable": list(result.unreadable),
                 "checked": state.checked.isoformat() if state.checked else None}
         lock = lock_reason(now.tags, [s.tag for s in states], plain, results) if fixed else ""
-        return lock, {"required": fixed, "environments": evidence}
+        return lock, {"required": fixed, "version": now.version, "tags": list(now.tags),
+                      "plain_tags": [t for t in now.tags if t in plain],
+                      "environments": evidence}
 
     def _counting(self, state: EnvState, result: EnvResult) -> EnvResult:
         """``result``, unless its check must not be relied on."""
@@ -655,7 +675,7 @@ class _Closing:
                 state.checked is None or state.checked < self._repeated_since):
             return replace(result, state="unklar", detail=self._repeat_error or _NOT_REPEATED)
         if state.old and result.state in ("weg", "neuer"):
-            return replace(result, state="unklar", detail=_TOO_OLD)
+            return replace(result, state="unklar", detail=_AHEAD if state.ahead else _TOO_OLD)
         return result
 
     def _close(self, entry: dict) -> None:
@@ -665,8 +685,11 @@ class _Closing:
         try:
             # one transaction: the settings cannot change between decision and row
             with transaction.atomic():
-                if _sent_since(self._report).filter(finding_id=entry["finding_id"]).exists():
-                    lock, evidence = ("Das Finding wurde seit diesem Bericht schon abgeschickt. "
+                same = {"finding_id": entry["finding_id"]}
+                if _unresolved(self._product).filter(**same).exists():
+                    lock, evidence = _UNRESOLVED, {}
+                elif _closed_since(self._report).filter(**same).exists():
+                    lock, evidence = ("Das Finding wurde seit diesem Bericht schon geschlossen. "
                                       "Ist es noch offen, erstell einen neuen Bericht."), {}
                 else:
                     lock, evidence = self._judge(now.finding)
@@ -776,7 +799,8 @@ def last_closing(product: Product) -> Optional[ClosingSummary]:
     """What the last closing did; None if there is a report since, or while it runs."""
     job = product.jobs.filter(kind="schliessen").order_by("-pk").first()
     if (job is None or job.status == Job.RUNNING
-            or Report.objects.filter(run__product=product, created__gt=job.started).exists()):
+            or Report.objects.filter(run__product=product, created__gt=job.started,
+                                     created__lte=timezone.now()).exists()):
         return None
     rows = list(job.closures.order_by("pk"))
     others = []

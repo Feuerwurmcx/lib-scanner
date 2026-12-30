@@ -37,6 +37,9 @@ TEMPLATES = [{
 }]
 STATIC_URL = "/static/"
 
+# a form carries one field per ticked finding; the default of 1000 can be too few
+DATA_UPLOAD_MAX_NUMBER_FIELDS = 20000
+
 DATABASES = {"default": {
     "ENGINE": "django.db.backends.sqlite3",
     "NAME": UI_DATA_DIR / "ui.db",

@@ -326,6 +326,27 @@ def test_the_notice_goes_once_every_environment_has_a_newer_check(client, cluste
 
 
 @pytest.mark.django_db
+def test_a_check_from_the_future_does_not_hide_the_notice(client, cluster):
+    product = make_product()
+    cluster.pods = [FakePod("web-1")]
+    _older_check(product, minutes=-600)
+    _aborted(product, "pruefung")
+
+    for page in _pages(client):
+        assert "Umgebungsprüfung ist nicht fertig geworden" in page
+
+
+@pytest.mark.django_db
+def test_a_report_from_the_future_is_not_the_one_of_a_failed_job(client, cluster):
+    product = make_product()
+    _a_report(product)
+    Report.objects.update(created=timezone.now() + timedelta(hours=10))
+    _aborted(product)
+
+    assert NO_REPORT in client.get("/laeufe/").content.decode()
+
+
+@pytest.mark.django_db
 def test_a_report_without_one_does_not_hide_a_failed_check(client, cluster):
     product = make_product()
     cluster.pods = [FakePod("web-1")]
