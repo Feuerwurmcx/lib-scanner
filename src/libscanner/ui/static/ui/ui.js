@@ -124,6 +124,9 @@ if (bar) {
       : !comment.value.trim() ? "Schreib einen Kommentar." : "";
     message.textContent = missing || hint;
     go.disabled = sending || missing !== "" || !boxes.some((box) => box.checked);
+    // the bar stays at the bottom: what gets the keyboard focus must scroll clear of it
+    document.documentElement.style.scrollPaddingBottom =
+      bar.hidden ? "" : bar.offsetHeight + 24 + "px";
   };
 
   for (const group of groups) {

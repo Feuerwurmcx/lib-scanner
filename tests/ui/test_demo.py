@@ -1,0 +1,247 @@
+"""The demo program, run as a process of its own and used over HTTP like a browser."""
+import http.cookiejar
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+DEMO = Path(__file__).with_name("demo.py")
+REAL_TOKEN = "0123456789abcdef0123456789abcdef01234567"
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="the demo starts its kubectl with sh")
+
+
+class Demo:
+    """``demo.py`` as a process, in an environment that looks like a working day."""
+
+    def __init__(self, tmp_path, *options):
+        self.tmp, self.home = tmp_path / "tmp", tmp_path / "home"
+        self.marker = tmp_path / "real-kubectl-was-run"
+        trap = tmp_path / "bin"
+        for directory in (self.tmp, self.home, trap):
+            directory.mkdir()
+        (trap / "kubectl").write_text("#!/bin/sh\ntouch '%s'\nexit 1\n" % self.marker)
+        (trap / "kubectl").chmod(0o755)
+        (tmp_path / "kubeconfig").write_text("not to be read\n")
+        env = dict(os.environ, DEFECTDOJO_TOKEN=REAL_TOKEN, TMPDIR=str(self.tmp),
+                   KUBECONFIG=str(tmp_path / "kubeconfig"), HOME=str(self.home),
+                   PATH="%s%s%s" % (trap, os.pathsep, os.environ["PATH"]),
+                   http_proxy="http://127.0.0.1:1", LIB_SCANNER_DEMO_DELAY="0")
+        for name in ("LIB_SCANNER_UI_DATA", "LIB_SCANNER_UI_KUBECTL", "DJANGO_SETTINGS_MODULE"):
+            env.pop(name, None)
+        self.errors = open(tmp_path / "stderr", "w+")
+        self.process = subprocess.Popen(
+            [sys.executable, str(DEMO), *options], env=env, stdout=subprocess.PIPE,
+            stderr=self.errors, text=True, encoding="utf-8")
+        self.output = []
+        self.url = self._wait_for_address()
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.pages = []
+        self.token = ""
+
+    def _wait_for_address(self):
+        lines = queue.Queue()
+
+        def read():
+            for line in self.process.stdout:
+                lines.put(line)
+            lines.put(None)
+
+        threading.Thread(target=read, daemon=True).start()
+        deadline = time.monotonic() + 90
+        while True:
+            line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            if line is None:
+                self.errors.seek(0)
+                raise AssertionError("the demo ended:\n%s%s" % ("".join(self.output),
+                                                                self.errors.read()))
+            self.output.append(line)
+            found = re.search(r"läuft auf (http://127\.0\.0\.1:\d+)/", line)
+            if found:
+                return found.group(1)
+
+    def get(self, path):
+        with self.opener.open(self.url + path, timeout=30) as response:
+            page = response.read().decode("utf-8")
+        found = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page)
+        if found:
+            self.token = found.group(1)
+        self.pages.append(page)
+        return page
+
+    def post(self, path, fields):
+        data = urllib.parse.urlencode(
+            dict(fields, csrfmiddlewaretoken=self.token), doseq=True).encode("utf-8")
+        with self.opener.open(self.url + path, data, timeout=30) as response:
+            page = response.read().decode("utf-8")
+        self.pages.append(page)
+        self.idle()
+        return page
+
+    def idle(self):
+        """Until no job is running."""
+        deadline = time.monotonic() + 60
+        while "data-job-url" in self.get("/einstellungen/"):
+            assert time.monotonic() < deadline, "a job does not end"
+            time.sleep(0.1)
+
+    def stop(self):
+        """Ctrl+C: ends well and leaves nothing behind."""
+        data = list(self.tmp.iterdir())
+        assert len(data) == 1, "one temporary directory: %s" % data
+        self.process.send_signal(signal.SIGINT)
+        assert self.process.wait(20) == 0
+        assert not list(self.tmp.iterdir())
+        assert not list(self.home.iterdir()), "nothing below the home directory"
+        assert not self.marker.exists(), "the kubectl of the PATH was run"
+        assert not any(REAL_TOKEN in page for page in self.pages)
+        self.errors.seek(0)
+        errors = self.errors.read()
+        assert "Traceback" not in errors and REAL_TOKEN not in errors
+
+    def kill(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(10)
+        self.errors.close()
+
+
+@pytest.fixture
+def start(tmp_path):
+    started = []
+
+    def make(*options):
+        started.append(Demo(tmp_path, *options))
+        return started[0]
+
+    yield make
+    for demo in started:
+        demo.kill()
+
+
+def _boxes(page):
+    """``{vuln_id and package: attributes}`` of the tickable findings on a page."""
+    boxes = {}
+    for attributes in re.findall(r'<input type="checkbox" name="finding"([^>]*)>', page):
+        found = dict(re.findall(r'([a-z-]+)="([^"]*)"', attributes))
+        found["disabled"] = " disabled" in attributes
+        boxes[found["data-label"]] = found
+    return boxes
+
+
+def _value(page, pattern):
+    return re.search(pattern, page, re.S).group(1)
+
+
+def test_demo_flow(start):
+    demo = start("--leer")
+    said = "".join(demo.output)
+    assert "Beispieldaten" in said
+    dojo_url = re.search(r"DefectDojo-Adresse: (http://127\.0\.0\.1:\d+)", said).group(1)
+
+    page = demo.get("/einstellungen/")
+    assert "DEFECTDOJO_TOKEN ist gesetzt" in page
+    demo.post("/einstellungen/adresse/", {"dojo_url": dojo_url})
+    demo.post("/einstellungen/produkt/", {"adresse": dojo_url, "dojo_id": "1"})
+    page = demo.get("/einstellungen/")
+    product = _value(page, r'name="product" value="(\d+)"')
+    assert 'value="beispiel-cluster"' in page
+    for tag in ("dev", "preprod", "prod"):
+        demo.post("/einstellungen/umgebung/", {
+            "product": product, "neu-tag": tag, "neu-ignored": "istio-proxy",
+            "neu-ziel-TOTAL_FORMS": "1", "neu-ziel-INITIAL_FORMS": "0",
+            "neu-ziel-0-context": "beispiel-cluster", "neu-ziel-0-namespace": "beispiel-" + tag,
+            "neu-ziel-0-selector": "app=beispiel"})
+    demo.post("/einstellungen/tag/", {"product": product, "tag": "beispiel-modul"})
+
+    page = demo.get("/laeufe/")
+    target = _value(page, r'<option value="(\d+)"[^>]*>dev:')
+    demo.post("/laeufe/neu/", {"target": target, "selector": "app=beispiel", "container": "app"})
+    page = demo.get("/laeufe/")
+    assert "✓ gültig" in page
+    run = _value(page, r'<select name="run"[^>]*>\s*<option value="(\d+)"')
+    demo.post("/laeufe/neu/", {"target": target, "selector": "app=beispiel-worker",
+                               "container": "app"})
+    page = demo.get("/laeufe/")
+    assert "✗ ungültig" in page and "lost_tail" in page
+    demo.post("/laeufe/bericht/", {"run": run, "tag": "dev", "coverage": "90",
+                                   "image_digest": ""})
+
+    page = demo.get("/findings/?urteil=nicht_im_image")
+    boxes = _boxes(page)
+    python = {label: box for label, box in boxes.items() if label.endswith("(python313)")}
+    curl = [box for label, box in boxes.items() if label.endswith("(libcurl4)")]
+    assert len(python) == 2 and all(box["data-lock"] == "" for box in python.values())
+    assert curl and all(box["data-lock"] == "läuft noch in prod" for box in curl)
+
+    report = _value(page, r'name="bericht" value="(\d+)"')
+    comment = python["CVE-BEISPIEL-1 (python313)"]["data-suggestion"]
+    assert comment.startswith("python313: Finding nennt 3.13.16")
+    demo.post("/findings/schliessen/?bericht=%s" % report, {
+        "product": product, "bericht": report, "grund": "Behoben", "kommentar": comment,
+        "finding": [box["value"] for box in python.values()]})
+
+    page = demo.get("/verlauf/")
+    assert page.count("✓ geschlossen") == 2 and "python313" in page
+    left = _boxes(demo.get("/findings/?urteil=nicht_im_image"))
+    assert not any(label.endswith("(python313)") for label in left) and left
+    demo.stop()
+
+
+def test_the_demo_starts_with_a_filled_example(start):
+    demo = start()
+
+    page = demo.get("/laeufe/")
+    assert "✓ gültig" in page and "✗ ungültig" in page and "lost_tail" in page
+    assert page.count('class="report"') == 1
+    assert "ließ sich nicht aktualisieren" not in page
+
+    boxes = {}
+    for verdict in ("nicht_im_image", "nie_angefasst", "geladen", "nicht_zuordenbar",
+                    "nur_gelesen"):
+        found = _boxes(demo.get("/findings/?urteil=" + verdict))
+        assert found, verdict
+        boxes.update(found)
+    assert boxes["CVE-BEISPIEL-1 (python313)"]["data-lock"] == ""
+    assert boxes["CVE-BEISPIEL-6 (libcurl4)"]["data-lock"] == "läuft noch in prod"
+    assert not boxes["CVE-BEISPIEL-19 (mariadb-client)"]["disabled"]
+    assert any(box["disabled"] for box in boxes.values()), "one with an unknown result"
+
+    page = demo.get("/verlauf/")
+    for state in ("✓ geschlossen", "↻ wieder geöffnet", "? Ergebnis unbekannt",
+                  "✗ fehlgeschlagen", "– übersprungen", "Gilt nicht mehr",
+                  "Der Stand ließ sich nicht lesen", "nicht wirksam geworden",
+                  "gilt das Schließen ab", "keine Umgebung“ behandelt", "nicht lesbar: /root",
+                  "Kein Prüfergebnis", "Für diesen Grund nicht nötig", "noch da (",
+                  "nicht prüfbar", "ohne Paketangabe",
+                  "Der Scan sieht vermutlich noch ein altes Image"):
+        assert state in page, state
+    assert "Seite 1 von" not in page
+    reopened = page.count("↻ wieder geöffnet")
+
+    product = _value(page, r'name="product" value="(\d+)"')
+    demo.post("/verlauf/aktualisieren/", {"product": product})
+    assert demo.get("/verlauf/").count("↻ wieder geöffnet") == reopened + 1
+    demo.stop()
+
+
+def test_the_demo_switches_add_pages_and_a_refused_token(start):
+    demo = start("--viele", "--stoerung")
+
+    assert "Seite 1 von 2" in demo.get("/verlauf/")
+    for path in ("/laeufe/", "/verlauf/"):
+        page = demo.get(path)
+        assert "ließ sich nicht aktualisieren" in page and "HTTP 401" in page
+    assert 'class="report"' in demo.get("/laeufe/")
+    demo.stop()

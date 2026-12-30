@@ -532,6 +532,35 @@ def test_no_answer_to_the_only_single_read_is_in_the_note(job_db, client, dojo, 
     assert services.REFRESH_FAILED in _text(client)
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("status", [Job.FAILED, Job.ABORTED])
+def test_the_runs_page_keeps_the_note_after_a_job_that_did_not_end_well(client, status):
+    product = make_product()
+    _closure(product)
+    _job(product, "bericht", status,
+         refresh_note=services.REFRESH_FAILED + ": Der Vorgang wurde unterbrochen.")
+
+    page = client.get("/laeufe/").content.decode()
+
+    assert services.REFRESH_FAILED in page
+
+
+def test_http_504_on_a_single_read_is_in_the_note(job_db, client, dojo):
+    product = make_product(url=dojo.url)
+    _elsewhere(dojo, 1, 2)
+    rows = [_closure(product, n, status=Closure.SENT, age=60) for n in (1, 2)]
+    dojo.status["finding"] = 504
+
+    _press(client, product)
+
+    job = Job.objects.get()
+    assert job.status == Job.FAILED and services.REFRESH_FAILED in job.refresh_note
+    assert "HTTP 504" in job.refresh_note
+    assert "1 Finding wurde nicht nachgefragt" in job.refresh_note
+    assert "HTTP 504" in _now(rows[0]).message and _now(rows[1]).message == ""
+    assert "HTTP 504" in _text(client)
+
+
 # --- the button ---------------------------------------------------------------------
 
 def _press(client, product):

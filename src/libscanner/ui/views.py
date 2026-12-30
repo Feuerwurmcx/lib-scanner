@@ -257,6 +257,9 @@ def _findings_page(request, error="", switched=False, form=None, report=None):
         total=sum(counts.values()), verdict=verdict,
         tabs=[(v, _VERDICT_NAMES[v], counts[v]) for v in order],
         hint=_VERDICT_HINTS[verdict], head=report.data["kopf"], gaps=_CHECK_GAPS,
+        # the texts of the report are written for Markdown
+        report_gaps=[g.replace("`kubectl exec`", "kubectl exec")
+                     for g in report.data["kopf"]["luecken"]],
         # columns of the table: tick, package, severity, version, one per environment
         detail_span=1 + len(data.environments), columns=4 + len(data.environments))
     if form:

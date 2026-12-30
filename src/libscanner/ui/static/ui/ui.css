@@ -211,11 +211,19 @@ tr.pk .locked{white-space:nowrap}
 .entry.muted{color:var(--dim);font-size:.9rem}
 .pages{display:flex;flex-wrap:wrap;gap:1rem;margin-top:1.2rem}
 
-@media(max-width:1000px){
+/* below about 1100 px the columns of the environments no longer fit side by side */
+@media(max-width:1100px){
   .findings th,.findings td{padding-left:.4rem;padding-right:.4rem}
   .findings .env .st{flex-wrap:wrap;row-gap:0;border-radius:12px}
   .findings .pkg{min-width:9.5rem}
   tr.fi .who{min-width:0}
 }
 @media(max-width:820px){.forms{grid-template-columns:1fr}.field{grid-template-columns:1fr}.top .in{gap:1rem}}
+/* a phone: the menu gets a line of its own, so that no entry is cut off */
+@media(max-width:560px){
+  .top .in{flex-wrap:wrap;height:auto;gap:0;padding-top:.6rem}
+  .top nav{width:100%;height:42px;justify-content:space-between}
+  .top nav a{padding:0 .3rem}
+  .close .msg{flex-basis:100%}
+}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}

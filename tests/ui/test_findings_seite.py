@@ -250,6 +250,15 @@ def test_coverage_warning_and_gaps_are_on_the_page(client):
         assert text in page
 
 
+@pytest.mark.django_db
+def test_the_gaps_of_the_report_carry_no_markdown(client):
+    _report(make_product(), [_finding(1)], luecken=["`kubectl exec`-Sitzungen fehlen."])
+
+    page = _page(client)
+
+    assert "kubectl exec-Sitzungen fehlen." in page and "`" not in page
+
+
 def test_a_finding_links_to_defectdojo_and_shows_its_evidence(client):
     product = make_product()
     _report(product, [_finding(17, beleg=["/usr/lib/beispiel.so"], hinweis="Ein Hinweis")])
