@@ -230,9 +230,14 @@ def test_rpm_database_reason_is_a_german_sentence():
         "Die rpm-Datenbank im Container ist nicht lesbar (no package database found).")
 
 
-def test_find_unable_to_restore_working_directory_is_harmless():
-    result = read_one(errors=find_error(
-        "find: Failed to restore initial working directory: /root: Permission denied"))
+@pytest.mark.parametrize("line", [
+    "find: Failed to restore initial working directory: /root: Permission denied",
+    "find: Failed to restore initial working directory: Permission denied",
+    "find: failed to restore initial working directory: Permission denied",
+    "find: failed to restore initial working directory: /root: Permission denied",
+])
+def test_find_unable_to_restore_working_directory_is_harmless(line):
+    result = read_one(errors=find_error(line))
     assert result.pypi == PYPI and result.problems == {}
     assert result.unreadable == []
 

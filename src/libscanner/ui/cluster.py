@@ -47,7 +47,7 @@ _FIND_HARMLESS_RE = re.compile(
 # the end marker shows that the search was finished. Harmless, and not a
 # directory for "unreadable".
 _FIND_CWD_RE = re.compile(
-    r"""find: Failed to restore initial working directory: ['‘"]?/.*: Permission denied""")
+    r"""find: [Ff]ailed to restore initial working directory: (['‘"]?/.*: )?Permission denied""")
 _QUOTES = (("'", "'"), ("‘", "’"), ('"', '"'))
 
 _SUFFIXES = (".dist-info", ".egg-info", ".whl", ".egg")
