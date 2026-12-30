@@ -1,5 +1,6 @@
 import os
 import struct
+import zlib
 
 import pytest
 
@@ -127,6 +128,39 @@ def test_too_small_slot_page_count_raises():
         parse_packages(_patched(make_rpmdb(many, slot_pages=2), 12, _u32(1)))
 
 
+# rpm zeroes what it frees: anything outside the blobs of the used slots is damage
+@pytest.mark.parametrize("number", range(len(PKGS)))
+def test_cleared_slot_with_its_blob_still_there_raises(number):
+    data = make_rpmdb(PKGS)
+    with pytest.raises(RpmDbError):
+        parse_packages(_patched(data, 32 + 16 * number, b"Slot" + b"\0" * 12))
+
+
+def test_erased_package_and_trailing_zero_blocks_are_accepted():
+    data = make_rpmdb(PKGS)
+    _, _, offset, blocks = struct.unpack_from("<4sIII", data, 32)  # libcurl4, the first blob
+    data = _patched(data, 32, b"Slot" + b"\0" * 12)
+    data = _patched(data, offset * 16, b"\0" * (blocks * 16))
+    got = parse_packages(data + b"\0" * 4096)
+    assert [p.name for p in got] == ["bash", "meta"]
+
+
+def test_overlapping_blobs_raise():
+    # a second, complete blob inside the data of the first one, with its own slot
+    inner = make_rpmdb_from_headers([make_header(NVR)])[4096:]
+    inner = _patched(inner, 4, _u32(2))
+    body_end = len(inner) - 12
+    inner = _patched(inner, body_end, _u32(zlib.adler32(inner[:body_end])))
+    # two bytes of padding put it on a block boundary
+    outer = make_header(NVR + [(5000, 7, len(inner) + 2, b"\0\0" + inner)])
+    data = make_rpmdb_from_headers([outer])
+    start = data.index(b"BlbS", 4096 + 16)
+    assert start % 16 == 0
+    data = _patched(data, 48, struct.pack("<4sIII", b"Slot", 2, start // 16, len(inner) // 16))
+    with pytest.raises(RpmDbError, match="overlap"):
+        parse_packages(data)
+
+
 @pytest.mark.parametrize("extra", [
     [_strings(1117, b"f"), _strings(1118, b"/x/"), _ints(1116, 1)],     # index behind DIRNAMES
     [_strings(1117, b"f", b"g"), _strings(1118, b"/x/"), _ints(1116, 0)],  # lengths differ
@@ -180,6 +214,12 @@ def test_choose_db_never_skips_another_format(first):
         choose_db([(RPM_DB_DIRS[0], first), (RPM_DB_DIRS[1], ["Packages.db"])])
 
 
+def test_choose_db_index_without_packages_raises():
+    # the database belongs here but is gone: one further down would be stale
+    with pytest.raises(RpmDbError):
+        choose_db([(RPM_DB_DIRS[0], ["Index.db"]), (RPM_DB_DIRS[1], ["Packages.db"])])
+
+
 def test_choose_db_without_any_database_raises():
     with pytest.raises(RpmDbError):
         choose_db([(d, None) for d in RPM_DB_DIRS])
@@ -189,6 +229,16 @@ def test_read_db_uses_the_first_directory_with_a_database(tmp_path):
     (tmp_path / "Packages.db").write_bytes(make_rpmdb([ONE]))
     got = read_db([str(tmp_path / "missing"), str(tmp_path)])
     assert [p.name for p in got] == ["a"]
+
+
+def test_read_db_does_not_pass_another_format_for_an_older_database(tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "rpmdb.sqlite").write_bytes(b"SQLite format 3\0")
+    (second / "Packages.db").write_bytes(make_rpmdb([ONE]))
+    with pytest.raises(RpmDbError):
+        read_db([str(first), str(second)])
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")

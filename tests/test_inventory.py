@@ -192,6 +192,14 @@ def test_rpm_malformed_package_line_is_incomplete(bad):
 
 # --- without the rpm program: the package database ----------------------------
 
+def rpm_on_path(tmp_path, monkeypatch):
+    """PATH holds one directory with an rpm that cannot be started."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "rpm").write_bytes(b"")
+    (tmp_path / "bin" / "rpm").chmod(0o644)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+
+
 def write_db(directory, *packages):
     (directory / "Packages.db").write_bytes(make_rpmdb(list(packages)))
 
@@ -224,7 +232,9 @@ def test_database_gives_the_same_result_as_rpm(tmp_path):
     lambda argv, **kw: _raise(PermissionError("rpm")),  # present, but cannot be started
     lambda argv, **kw: subprocess.CompletedProcess([], 0, stdout=LIST_OUT.encode(), stderr=b"error: x\n"),
 ])
-def test_failing_rpm_does_not_fall_back(tmp_path, run):
+def test_failing_rpm_does_not_fall_back(tmp_path, monkeypatch, run):
+    # a PermissionError only means "rpm is there" if PATH really holds one
+    rpm_on_path(tmp_path, monkeypatch)
     write_db(tmp_path, {"name": "a", "version": "1", "release": "1", "files": ["/a"]})
     assert rpm_packages(run=run, db_dirs=(str(tmp_path),)) == ([], False)
 
@@ -237,6 +247,58 @@ def test_rpm_vanishing_between_the_calls_does_not_fall_back(tmp_path):
             raise FileNotFoundError("rpm")
         return _result(LIST_OUT.encode())
     assert rpm_packages(run=run, db_dirs=(str(tmp_path),)) == ([], False)
+
+
+# --- the real subprocess.run with a PATH of its own ----------------------------
+
+def db_with_one_package(directory):
+    write_db(directory, {"name": "a", "version": "1", "release": "1", "files": ["/a"]})
+
+
+def search_path(tmp_path, monkeypatch, *names):
+    """PATH made of entries below tmp_path, so the machine's rpm never counts."""
+    monkeypatch.setenv("PATH", os.pathsep.join(str(tmp_path / n) for n in names))
+
+
+@pytest.fixture
+def locked_dir(tmp_path):
+    path = tmp_path / "locked"
+    path.mkdir()
+    path.chmod(0)
+    yield path
+    path.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches everything")
+def test_unsearchable_path_entry_without_rpm_reads_the_database(tmp_path, monkeypatch, locked_dir):
+    db_with_one_package(tmp_path)
+    (tmp_path / "bin").mkdir()
+    search_path(tmp_path, monkeypatch, "locked", "bin")
+    pkgs, ok = rpm_packages(db_dirs=(str(tmp_path),))
+    assert ok is True and [p["name"] for p in pkgs] == ["a"]
+
+
+def test_file_as_path_entry_without_rpm_reads_the_database(tmp_path, monkeypatch):
+    db_with_one_package(tmp_path)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "file").write_bytes(b"")
+    search_path(tmp_path, monkeypatch, "bin", "file")  # last entry decides the error
+    pkgs, ok = rpm_packages(db_dirs=(str(tmp_path),))
+    assert ok is True and [p["name"] for p in pkgs] == ["a"]
+
+
+def test_rpm_that_is_not_executable_does_not_fall_back(tmp_path, monkeypatch):
+    db_with_one_package(tmp_path)
+    rpm_on_path(tmp_path, monkeypatch)
+    assert rpm_packages(db_dirs=(str(tmp_path),)) == ([], False)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches everything")
+def test_rpm_behind_an_unsearchable_entry_does_not_fall_back(tmp_path, monkeypatch, locked_dir):
+    db_with_one_package(tmp_path)
+    rpm_on_path(tmp_path, monkeypatch)
+    search_path(tmp_path, monkeypatch, "locked", "bin")
+    assert rpm_packages(db_dirs=(str(tmp_path),)) == ([], False)
 
 
 def test_damaged_database_is_incomplete(tmp_path):

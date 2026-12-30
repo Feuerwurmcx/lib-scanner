@@ -15,6 +15,7 @@ RPM_DB_DIRS = ("/usr/lib/sysimage/rpm", "/var/lib/rpm")
 
 _DB_NAME = "Packages.db"
 _OTHER_FORMATS = ("Packages", "rpmdb.sqlite")  # bdb, sqlite
+_INDEX_NAME = "Index.db"  # ndb: the index that belongs to Packages.db
 _IGNORED = {"gpg-pubkey"}
 
 # the file is little-endian, a header blob inside it big-endian
@@ -55,11 +56,9 @@ def _blobs(data):
     slot_end = pages * _PAGE
     if not pages or slot_end > len(data):
         raise RpmDbError("slot pages do not fit in the file")
-    # rpm never removes a slot page: a slot right behind them means the count is wrong
-    if data[slot_end:slot_end + 4] == b"Slot":
-        raise RpmDbError("more slot pages than the file header says")
 
     blobs = []  # type: List[bytes]
+    spans = []  # type: List[Tuple[int, int]]
     seen = set()  # type: set
     for pos in range(_FILE_HEADER.size, slot_end, _SLOT.size):
         magic, index, offset, count = _SLOT.unpack_from(data, pos)
@@ -75,7 +74,26 @@ def _blobs(data):
             raise RpmDbError("package index %d used twice" % index)
         seen.add(index)
         blobs.append(_blob(data, index, offset * _BLOCK, count))
+        spans.append((offset * _BLOCK, (offset + count) * _BLOCK))
+    _check_free_space(data, slot_end, spans)
     return blobs
+
+
+def _check_free_space(data, slot_end, spans):
+    # type: (bytes, int, List[Tuple[int, int]]) -> None
+    """Blobs must not overlap, and all space between and behind them is zero.
+
+    rpm zeroes what it frees. Anything else there belongs to a package that no
+    slot points to any more (a cleared slot, a slot page count that is too
+    small).
+    """
+    free = slot_end
+    for start, end in sorted(spans) + [(len(data), len(data))]:
+        if start < free:
+            raise RpmDbError("blobs overlap at byte %d" % start)
+        if any(data[free:start]):
+            raise RpmDbError("data outside the used slots behind byte %d" % free)
+        free = end
 
 
 def _blob(data, index, start, count):
@@ -199,8 +217,9 @@ def choose_db(listings):
     # type: (Sequence[Tuple[str, Optional[Sequence[str]]]]) -> str
     """Path of the ``Packages.db``; ``listings`` holds (directory, file names or None).
 
-    A directory with a database of another format ends the search: a
-    ``Packages.db`` further down would be a stale leftover.
+    A directory with a database of another format, or with the index of a
+    missing ``Packages.db``, ends the search: a ``Packages.db`` further down
+    would be a stale leftover.
     """
     for directory, names in listings:
         if names is None:
@@ -210,6 +229,8 @@ def choose_db(listings):
             raise RpmDbError("unsupported package database: %s/%s" % (directory, other[0]))
         if _DB_NAME in names:
             return "%s/%s" % (directory, _DB_NAME)
+        if _INDEX_NAME in names:
+            raise RpmDbError("%s/%s is missing" % (directory, _DB_NAME))
     raise RpmDbError("no package database found")
 
 

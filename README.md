@@ -23,7 +23,9 @@ Das Werkzeug stuft ein, es schließt keine Findings. Die Lücke bleibt im Image.
 
 Die RPM-Pakete erfragt das Inventar beim Programm `rpm` im Image. Fehlt `rpm`
 dort, wird die Paketdatenbank (Format ndb, SUSE) direkt gelesen; andere
-Formate ergeben ein unvollständiges Inventar.
+Formate ergeben ein unvollständiges Inventar. Ist das Inventar unvollständig,
+bekommen `rpm`-Findings, deren Paket nicht in der Liste steht,
+`nicht_zuordenbar`, nicht `nicht_im_image`.
 
 ## Voraussetzungen
 

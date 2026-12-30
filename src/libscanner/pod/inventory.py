@@ -45,6 +45,12 @@ def _run_rpm(run, argv):
                    env=dict(os.environ, LC_ALL="C"))
     except FileNotFoundError:
         raise
+    except (PermissionError, NotADirectoryError):
+        # also raised without any rpm, for a PATH entry that cannot be searched
+        # or is not a directory; exists() is False below such an entry
+        if any(os.path.exists(os.path.join(d, argv[0])) for d in os.get_exec_path()):
+            return None
+        raise FileNotFoundError(argv[0])
     except OSError:
         return None
     if proc.returncode != 0:
