@@ -120,7 +120,9 @@ def _runs_page(request, run_form=None, report_form=None, error=""):
             report_form=report_form,
             # a page is reloaded when a job ends; what went wrong must be on it
             last_job=last_job,
-            history_problem=last_job.refresh_note if last_job else "")
+            # while it runs, the note only says what stays if it is cut off
+            history_problem=(last_job.refresh_note
+                             if last_job and last_job.status != Job.RUNNING else ""))
         _add_unfinished_check(product, context)
     return render(request, "ui/laeufe.html", context)
 

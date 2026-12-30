@@ -942,15 +942,14 @@ class _SingleReads:
         return state
 
     def finish(self) -> None:
-        """Raises if the token was refused or findings were not asked for."""
+        """Raises if the token was refused or DefectDojo did not answer."""
         if self._stopped is None:
             return
-        if self._stopped.status == 401:
+        if self._stopped.status == 401 or not self._left:
             raise self._stopped
-        if self._left:
-            raise DojoError("%s %s nicht nachgefragt." % (
-                self._stopped, "1 Finding wurde" if self._left == 1
-                else "%d Findings wurden" % self._left))
+        raise DojoError("%s %s nicht nachgefragt." % (
+            self._stopped, "1 Finding wurde" if self._left == 1
+            else "%d Findings wurden" % self._left))
 
 
 def _without_read_error(message: str) -> str:

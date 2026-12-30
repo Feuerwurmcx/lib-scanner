@@ -502,6 +502,36 @@ def test_a_report_that_fails_before_the_refresh_keeps_the_notice(job_db, client,
     assert "alt" in _text(client)
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("kind", ["bericht", "verlauf"])
+def test_a_refresh_that_is_still_running_is_not_called_interrupted(client, kind):
+    product = make_product()
+    _closure(product)
+    _job(product, kind, Job.RUNNING,
+         refresh_note=services.REFRESH_FAILED + ": Der Vorgang wurde unterbrochen.")
+
+    for path in (PAGE, "/laeufe/", "/findings/"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert services.REFRESH_FAILED not in response.content.decode()
+
+
+@pytest.mark.parametrize("status", [Closure.SENT, Closure.REOPENED])
+def test_no_answer_to_the_only_single_read_is_in_the_note(job_db, client, dojo, status):
+    product = make_product(url=dojo.url)
+    _elsewhere(dojo, 1)
+    row = _closure(product, status=status, age=60)
+    dojo.wire["finding"] = b""
+
+    _press(client, product)
+
+    job = Job.objects.get()
+    assert job.status == Job.FAILED and services.REFRESH_FAILED in job.refresh_note
+    assert "abgebrochen" in job.refresh_note and "nachgefragt" not in job.refresh_note
+    assert _now(row).status == status and "ließ sich nicht lesen" in row.message
+    assert services.REFRESH_FAILED in _text(client)
+
+
 # --- the button ---------------------------------------------------------------------
 
 def _press(client, product):
