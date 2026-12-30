@@ -41,11 +41,23 @@ def _valid_runs(product):
 
 
 def _target_choices(product, targets):
-    """``(target, selector, container)`` to choose from, with what to prefill."""
-    last = {}
-    for run in product.runs.order_by("pk"):
-        last[run.environment_tag] = (run.selector, run.container)
-    return [(t, *last.get(t.environment.tag, (t.selector, ""))) for t in targets]
+    """``(target, selector, container)`` to choose from, with what to prefill.
+
+    A wrong prefill would collect from the wrong pods unnoticed: a selector is
+    only taken from the target itself or from its own last run that got through.
+    """
+    of_target, of_environment = {}, {}
+    for run in product.runs.exclude(status__in=(Run.FAILED, Run.ABORTED)).order_by("pk"):
+        of_target[run.environment_tag, run.context, run.namespace] = (run.selector,
+                                                                      run.container)
+        of_environment[run.environment_tag] = run.container
+    choices = []
+    for target in targets:
+        tag = target.environment.tag
+        selector, container = of_target.get((tag, target.context, target.namespace),
+                                            ("", of_environment.get(tag, "")))
+        choices.append((target, target.selector or selector, container))
+    return choices
 
 
 def _verdicts(report):

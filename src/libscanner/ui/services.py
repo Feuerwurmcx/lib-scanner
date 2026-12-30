@@ -159,7 +159,9 @@ def _checked(directory: str, pods: List[str]) -> Tuple[str, List[str], List[str]
                 unusable += ["Image %s: %s" % (digest, p) for p in one.problems]
         if usable:
             return Run.VALID, digests, unusable
-        return Run.INVALID, digests, exc.problems
+        # without the hint of the command line about --image-digest
+        return Run.INVALID, digests, [
+            p for p in exc.problems if not p.startswith("Die Pods haben mehrere Image-Digests")]
 
 
 def _scrubbed(value: Any) -> Any:
@@ -182,7 +184,10 @@ def create_report(job: Job, run: Run, tag: str, coverage: float,
     try:
         loaded = load_run(directory, image_digest)
     except InvalidRun as exc:
-        raise ValueError("Der Lauf ist so nicht mehr auswertbar: %s" % "; ".join(exc.problems))
+        lead = ("Für diesen Image-Digest lässt sich der Lauf nicht auswerten"
+                if image_digest in run.unusable_digests
+                else "Der Lauf ist nicht mehr auswertbar")
+        raise ValueError("%s: %s" % (lead, "; ".join(exc.problems)))
     product = run.product
     jobs.report_progress(job, "Lese die aktiven Findings")
     findings = clients.dojo_client(product.dojo_url).active_findings(product.dojo_id)

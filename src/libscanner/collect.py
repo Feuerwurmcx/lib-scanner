@@ -35,6 +35,21 @@ def _exec_command(handler: Any, pod: str, key: str) -> Optional[List[str]]:
     return list(command)
 
 
+def _check_permission(kc: Kubectl, namespace: str) -> None:
+    """Only a ``no`` is a missing permission; anything else is kubectl failing."""
+    rc, out, err = kc.run(["auth", "can-i", "create", "pods/exec", "-n", namespace], check=False)
+    answer = out.decode("utf-8", errors="replace").strip()
+    if answer == "yes":
+        return
+    if answer == "no" or answer.startswith("no "):  # "no - <reason>"
+        message = ("Keine Berechtigung für 'kubectl exec' in Namespace %s. Der Weg über das "
+                   "Container-Log ist noch nicht umgesetzt." % namespace)
+        rest = "\n".join(line for line in err.splitlines() if not line.startswith("Warning:"))
+        raise CollectError("\n".join(filter(None, (message, rest.strip()))))
+    raise CollectError("kubectl konnte die Berechtigung nicht prüfen:\n%s"
+                       % (err or "Antwort %r (Exit %s)" % (answer, rc)))
+
+
 def _describe_pod(item: dict, container: str) -> dict:
     name = (item.get("metadata") or {}).get("name")
     if not isinstance(name, str):
@@ -115,11 +130,7 @@ def collect(namespace: str, selector: str, container: str, out_dir: str,
                            % out_dir)
     kc = Kubectl(kubectl, context, runner if runner is not None else subprocess.run)
 
-    _, out, _ = kc.run(["auth", "can-i", "create", "pods/exec", "-n", namespace], check=False)
-    if out.decode("utf-8", errors="replace").strip() != "yes":
-        raise CollectError(
-            "Keine Berechtigung für 'kubectl exec' in Namespace %s. Der Weg über das "
-            "Container-Log ist noch nicht umgesetzt." % namespace)
+    _check_permission(kc, namespace)
 
     _, out, _ = kc.run(["get", "pods", "-n", namespace, "-l", selector, "-o", "json"])
     try:

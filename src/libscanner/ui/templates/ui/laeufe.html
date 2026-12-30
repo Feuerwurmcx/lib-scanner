@@ -76,7 +76,7 @@
         {% else %}<span class="st unk">läuft</span> <span class="dim">{{ run.job.progress }}</span>{% endif %}
         {% if run.status == "fehler" or run.status == "abgebrochen" %}<p class="message">{{ run.job.message }}</p>{% endif %}
         {% if run.problems %}<ul>{% for problem in run.problems %}<li>{{ problem }}</li>{% endfor %}</ul>{% endif %}
-        {% if run.digests|length > 1 %}<p class="warn">Verschiedene Images. Für den Bericht einen Digest angeben:</p>{% for digest in run.digests %}<div class="mono digest">{{ digest }}</div>{% endfor %}{% endif %}
+        {% if run.digests|length > 1 %}<p class="warn">Verschiedene Images.{% if run.status == "gueltig" %} Für den Bericht einen Digest angeben:{% endif %}</p>{% for digest in run.digests %}<div class="mono digest">{{ digest }}{% if digest in run.unusable_digests %} <span class="st bad">nicht auswertbar</span>{% endif %}</div>{% endfor %}{% endif %}
       </td>
       <td>{% for report, verdicts in run.shown_reports %}
         <div class="report">

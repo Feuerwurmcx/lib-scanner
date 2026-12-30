@@ -230,16 +230,71 @@ def test_a_target_of_another_product_is_refused(db, client):
     assert not Run.objects.exists() and not Job.objects.exists()
 
 
-def test_the_last_run_of_the_environment_prefills_the_form(job_db, client, kubectl):
-    product = make_product()
-    first, second = _environment(product, "dev", (("kontext", "NAMESPACE", ""),
-                                                  ("kontext", "zwei", "app=zwei")))
-    assert _start(client, first, selector="app=letzte", container="app").status_code == 302
+def _prefill(client, target):
+    """``(selector, container)`` that choosing this target fills in."""
+    attrs = dict(_options(_page(client), "target"))[str(target.pk)]
+    return tuple(html.unescape(re.search(r'data-%s="([^"]*)"' % name, attrs).group(1))
+                 for name in ("selector", "container"))
 
-    options = dict(_options(_page(client), "target"))
-    for target in (first, second):
-        assert 'data-selector="app=letzte"' in options[str(target.pk)]
-        assert 'data-container="app"' in options[str(target.pk)]
+
+def _two_targets(product, first="", second=""):
+    return _environment(product, "dev", (("k1", "ns1", first), ("k2", "ns2", second)))
+
+
+def test_the_selector_of_a_target_wins_over_the_last_run(job_db, client, kubectl):
+    first, second = _two_targets(make_product(), "app=a", "app=b")
+    _start(client, first, selector="app=getippt", container="app")
+
+    assert _prefill(client, first) == ("app=a", "app")
+    assert _prefill(client, second) == ("app=b", "app")  # container of the environment
+
+
+def test_a_target_without_selector_takes_only_its_own_last_one(job_db, client, kubectl):
+    first, second = _two_targets(make_product())
+    _start(client, first, selector="app=eins", container="app")
+
+    assert _prefill(client, first) == ("app=eins", "app")
+    assert _prefill(client, second) == ("", "app")
+
+
+def test_the_container_is_the_one_of_the_same_target_first(job_db, client, kubectl):
+    first, second = _two_targets(make_product())
+    kubectl.pods = [k8s_pod("web-1", container="eins")]
+    _start(client, first, container="eins")
+    kubectl.pods = [k8s_pod("web-1", container="zwei")]
+    _start(client, second, container="zwei")
+
+    assert _prefill(client, first)[1] == "eins" and _prefill(client, second)[1] == "zwei"
+
+
+def test_a_selector_changed_in_the_settings_is_prefilled(job_db, client, kubectl):
+    _, target = _setup()
+    _start(client, target, selector="app=web")
+    ClusterTarget.objects.filter(pk=target.pk).update(selector="app=neu")
+
+    assert _prefill(client, target) == ("app=neu", "app")
+    assert _value(_page(client), "selector") == "app=neu"
+
+
+@pytest.mark.parametrize("status", [Run.FAILED, Run.ABORTED])
+def test_a_failed_run_prefills_nothing(job_db, client, kubectl, status):
+    first, _ = _two_targets(make_product())
+    _start(client, first, selector="app=gut", container="app")
+    kubectl.fail = ("get pods", "nichts")
+    _start(client, first, selector="app=vertippt", container="falsch")
+    Run.objects.filter(pk=Run.objects.latest("pk").pk).update(status=status)
+
+    assert _prefill(client, first) == ("app=gut", "app")
+
+
+def test_the_submitted_selector_is_used_and_listed(job_db, client, kubectl):
+    first, second = _two_targets(make_product(), "app=a", "app=b")
+    _start(client, second, selector="app=a")  # as typed, without any script
+
+    run = Run.objects.get()
+    assert (run.context, run.selector) == ("k2", "app=a")
+    assert "app=a" in _page(client).split("<tbody>")[1]
+    assert any("app=a" in argv for argv in kubectl.calls)
 
 
 # --- several images -----------------------------------------------------------------
@@ -260,6 +315,89 @@ def test_pods_with_different_images_need_a_digest_for_the_report(job_db, client,
 
     assert _report(client, run, image_digest="sha256:bbb").status_code == 302
     assert Report.objects.get().data["kopf"]["pods"] == ["web-2"]
+
+
+class _OneImageBroken(FakeKubectl):
+    """The observation of the pods in ``broken`` cannot be evaluated."""
+
+    broken = ()
+
+    def __call__(self, argv, **kwargs):
+        if argv[-1].endswith("beobachtet.json") and set(self.broken) & set(argv):
+            self.files = {"beobachtet.json": "{}"}
+        try:
+            return super().__call__(argv, **kwargs)
+        finally:
+            self.files = {}
+
+
+def _two_images(monkeypatch, *broken):
+    fake = _OneImageBroken(pods=[k8s_pod("web-1", digest="sha256:aaa"),
+                                 k8s_pod("web-2", digest="sha256:bbb")])
+    fake.broken = broken
+    monkeypatch.setattr(clients, "kubectl_runner", lambda: fake)
+    return fake
+
+
+def test_with_one_usable_image_the_run_is_valid_and_marks_the_other(job_db, client,
+                                                                   monkeypatch, dojo):
+    _, target = _setup(dojo)
+    _two_images(monkeypatch, "web-2")
+    run = _valid_run(client, target)
+
+    assert run.problems == ["Image sha256:bbb: web-2/beobachtet.json hat nicht das Schema 1"]
+    assert run.unusable_digests == ["sha256:bbb"]
+    page = _page(client)
+    assert run.problems[0] in page
+    assert page.count("nicht auswertbar</span>") == 1
+    assert re.search(r'sha256:bbb\s*<span class="st bad">nicht auswertbar</span>', page)
+
+    _report(client, run, image_digest="sha256:bbb")
+    message = Job.objects.get(kind="bericht").message
+    assert "nicht das Schema" in message and "nicht mehr" not in message
+    assert not Report.objects.exists()
+    _report(client, run, image_digest="sha256:aaa")
+    assert Report.objects.get().data["kopf"]["pods"] == ["web-1"]
+
+
+def test_with_no_usable_image_the_run_is_invalid_with_all_reasons(job_db, client,
+                                                                  monkeypatch):
+    _, target = _setup()
+    _two_images(monkeypatch, "web-1", "web-2")
+    _start(client, target)
+
+    run = Run.objects.get()
+    assert run.status == Run.INVALID
+    assert run.problems == ["web-%d/beobachtet.json hat nicht das Schema 1" % n
+                            for n in (1, 2)]
+    page = html.unescape(_page(client))
+    assert "--image-digest" not in page and "Digest angeben" not in page
+    assert "sha256:aaa" in page and "sha256:bbb" in page
+
+
+@pytest.mark.parametrize("images", [1, 2])
+def test_a_digest_the_run_does_not_have_is_a_form_error(job_db, client, kubectl, images):
+    _, target = _setup()
+    kubectl.pods = [k8s_pod("web-%d" % n, digest="sha256:" + "ab"[n - 1] * 3)
+                    for n in range(1, images + 1)]
+    run = _valid_run(client, target)
+    response = _report(client, run, image_digest="sha256:ccc")
+
+    assert response.status_code == 200
+    assert "Diesen Image-Digest hat der Lauf nicht." in response.content.decode()
+    assert not Job.objects.filter(kind="bericht").exists()
+
+
+def test_an_unreachable_cluster_is_not_called_a_missing_permission(job_db, client, kubectl):
+    _, target = _setup()
+    kubectl.can_i, kubectl.can_i_rc = "", 1
+    kubectl.fail = ("auth can-i", "Unable to connect to the server: no such host")
+    _start(client, target)
+
+    page = html.unescape(_page(client))
+    assert "kubectl konnte die Berechtigung nicht prüfen:\nUnable to connect to the server: "\
+        "no such host" in page
+    assert "Keine Berechtigung" not in page
 
 
 # --- reports ------------------------------------------------------------------------

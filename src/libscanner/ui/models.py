@@ -151,6 +151,12 @@ class Run(models.Model):
     class Meta:
         constraints = [_known_status(_RUN_STATUSES, "run_status")]
 
+    @property
+    def unusable_digests(self) -> list:
+        """The images of a valid run that no report can be made of; see its problems."""
+        return [d for d in self.digests
+                if any(p.startswith("Image %s: " % d) for p in self.problems)]
+
 
 class Report(models.Model):
     run = models.ForeignKey(Run, models.CASCADE, related_name="reports")

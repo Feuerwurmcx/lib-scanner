@@ -193,7 +193,12 @@ class ReportForm(forms.Form):
     def clean(self) -> dict:
         data = super().clean()
         run = data.get("run")
-        if run and len(run.digests) > 1 and "image_digest" in data and not data["image_digest"]:
+        if not run or "image_digest" not in data:
+            return data
+        digest = data["image_digest"]
+        if digest and digest not in run.digests:
+            self.add_error("image_digest", "Diesen Image-Digest hat der Lauf nicht.")
+        elif not digest and len(run.digests) > 1:
             self.add_error("image_digest", "Die Pods dieses Laufs haben verschiedene Images. "
                                            "Trag den Digest ein, für den der Bericht gelten "
                                            "soll.")
