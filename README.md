@@ -70,7 +70,8 @@ mit dem Starter, nimmt das Inventar desselben Images auf und erzeugt daraus
 mit `lib-scanner report` den Bericht.
 
 Ein Lauf in einem echten Kubernetes-Cluster mit echten DefectDojo-Findings hat
-stattgefunden. Noch nicht gelaufen ist ein Lauf auf x86_64.
+stattgefunden. Nicht bestätigt sind bisher ein Lauf aus der CI und ein Lauf auf
+x86_64.
 
 Die Urteile gelten nur für das gemessene Image. Die Images für Entwicklung und
 Produktion (dev und prod) können verschieden sein.
