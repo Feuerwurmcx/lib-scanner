@@ -93,7 +93,7 @@ def _run(job_id: int, work: Callable[[Job], None]) -> None:
         except KNOWN_ERRORS as exc:
             message = clients.scrub(str(exc)) or type(exc).__name__
     except BaseException:  # also SystemExit: the thread ends either way
-        _print_traceback()
+        print_traceback()
     finally:
         try:
             _finish(job_id, status, message)
@@ -101,7 +101,7 @@ def _run(job_id: int, work: Callable[[Job], None]) -> None:
             connection.close()
 
 
-def _print_traceback() -> None:
+def print_traceback() -> None:
     try:
         sys.stderr.write(clients.scrub(traceback.format_exc()))
         sys.stderr.flush()
@@ -119,7 +119,7 @@ def _finish(job_id: int, status: str, message: str) -> None:
                     status=status, message=message, finished=timezone.now())
             return
         except Exception:
-            _print_traceback()  # the database is locked or broken
+            print_traceback()  # the database is locked or broken
             connection.close()
             if attempt < _FINISH_ATTEMPTS:
                 time.sleep(attempt)

@@ -45,3 +45,84 @@ for (const box of document.querySelectorAll("[data-job-url]")) {
   };
   setTimeout(ask, 2000);
 }
+
+// Findings: the rows of a package fold, a package ticks its findings, and the bar
+// for closing shows what the ticked ones allow. Without this script all is open.
+const bar = document.getElementById("close");
+if (bar) {
+  const groups = Array.from(document.querySelectorAll("table.findings tbody"));
+  const boxes = Array.from(document.querySelectorAll('input[name="finding"]'));
+  const reasons = Array.from(bar.querySelectorAll('input[name="grund"]'));
+  const comment = document.getElementById("close-comment");
+  const locked = document.getElementById("close-locked");
+  const list = document.getElementById("close-locks");
+  let chosen = "";      // the reason the user picked, "" if none
+  let typed = false;    // the comment is the user's own
+
+  const plural = (n, one, many) => n === 1 ? "1 " + one : n + " " + many;
+
+  const update = () => {
+    const ticked = boxes.filter((box) => box.checked);
+    let packages = 0;
+    for (const group of groups) {
+      const all = group.querySelector("input[data-package]");
+      if (!all) continue;
+      const own = Array.from(group.querySelectorAll('input[name="finding"]'));
+      const n = own.filter((box) => box.checked).length;
+      all.checked = n > 0 && n === own.length;
+      all.indeterminate = n > 0 && n < own.length;
+      all.closest("tr").classList.toggle("sel", n > 0);
+      if (n) packages += 1;
+    }
+    bar.hidden = !ticked.length;
+
+    const locks = ticked.filter((box) => box.dataset.lock);
+    list.replaceChildren(...locks.map((box) => {
+      const item = document.createElement("li");
+      item.textContent = box.dataset.label + ": " + box.dataset.lock;
+      return item;
+    }));
+    locked.hidden = list.hidden = !locks.length;
+    const fixed = reasons[0];
+    fixed.disabled = locks.length > 0;
+    const wanted = chosen || "Behoben";
+    for (const radio of reasons) radio.checked = !radio.disabled && radio.value === wanted && ticked.length > 0;
+
+    if (!typed) {
+      const suggestions = fixed.checked ? ticked.map((box) => box.dataset.suggestion) : [];
+      comment.value = [...new Set(suggestions.filter(Boolean))].join("\n");
+    }
+    document.getElementById("close-count").textContent = ticked.length
+      ? plural(ticked.length, "Finding", "Findings") + " aus " + plural(packages, "Zeile", "Zeilen")
+      : "";
+  };
+
+  for (const group of groups) {
+    const button = group.querySelector("button.exp");
+    if (!button) continue;
+    const rows = group.querySelectorAll("tr.fi");
+    const show = (open) => {
+      button.setAttribute("aria-expanded", open);
+      for (const row of rows) row.hidden = !open;
+    };
+    button.disabled = false;
+    button.addEventListener("click", () => show(button.getAttribute("aria-expanded") !== "true"));
+    show(false);
+  }
+  document.addEventListener("change", (event) => {
+    const target = event.target;
+    if (target.matches("input[data-package]")) {
+      for (const box of target.closest("tbody").querySelectorAll('input[name="finding"]')) {
+        box.checked = target.checked;
+      }
+    } else if (target.name === "grund") {
+      chosen = target.value;
+    } else if (target.name !== "finding") {
+      return;
+    }
+    update();
+  });
+  comment.addEventListener("input", () => {
+    typed = comment.value.trim() !== "";
+  });
+}

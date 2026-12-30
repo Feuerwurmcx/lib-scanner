@@ -1,0 +1,240 @@
+"""The check of the environments: what gets stored and when it counts."""
+import pytest
+
+from conftest import TOKEN, make_product
+from fakes import FakeContainer, FakePod
+from libscanner.ui import jobs, services
+from libscanner.ui.models import EnvCheck, Environment, Job, Report
+from libscanner.ui.rules import evaluate
+from test_laeufe import (_findings, _report, _setup, _valid_run,  # noqa: F401
+                         data_dir, kubectl)
+
+
+def _env(product, tag="dev", namespaces=("NAMESPACE",)):
+    environment = Environment.objects.create(product=product, tag=tag)
+    for namespace in namespaces:
+        environment.targets.create(context="kontext", namespace=namespace)
+    return environment
+
+
+def _check(product, *environments):
+    job = Job.objects.create(product=product, kind="pruefung", status=Job.DONE)
+    services.check_environments(job, environments)
+
+
+def _sets(environment):
+    return services.latest_sets(environment)[0]
+
+
+@pytest.mark.django_db
+def test_all_targets_of_an_environment_are_in_one_check(cluster):
+    product = make_product()
+    environment = _env(product, namespaces=("NAMESPACE", "zweiter"))
+    cluster.pods = [FakePod("web-1"), FakePod("web-1", namespace="zweiter")]
+    _check(product, environment)
+
+    assert EnvCheck.objects.count() == 1
+    sets, checked = services.latest_sets(environment)
+    assert checked and [s.label for s in sets] == ["NAMESPACE/web-1/django",
+                                                   "zweiter/web-1/django"]
+    assert evaluate("rpm", "python313", "3.13.16", sets).state == "neuer"
+
+
+@pytest.mark.django_db
+def test_with_one_target_the_label_has_no_namespace(cluster):
+    product = make_product()
+    environment = _env(product)
+    cluster.pods = [FakePod("web-1")]
+    _check(product, environment)
+
+    assert [s.label for s in _sets(environment)] == ["web-1/django"]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("kind,name,version", [("rpm", "weg", "1.0"), ("pypi", "weg", "1.0")])
+def test_a_target_without_containers_locks(cluster, kind, name, version):
+    """The package is gone in the other target; the empty one must not vanish."""
+    product = make_product()
+    environment = _env(product, namespaces=("NAMESPACE", "leer"))
+    cluster.pods = [FakePod("web-1")]
+    _check(product, environment)
+
+    result = evaluate(kind, name, version, _sets(environment))
+    assert result.state == "unklar"
+    assert "leer" in result.detail and "keine laufenden Pods" in result.detail
+
+
+@pytest.mark.django_db
+def test_a_target_of_ignored_containers_only_locks(cluster):
+    product = make_product()
+    environment = _env(product)
+    cluster.pods = [FakePod("web-1", [FakeContainer("istio-proxy")])]
+    _check(product, environment)
+
+    assert evaluate("rpm", "weg", "1.0", _sets(environment)).state == "unklar"
+
+
+@pytest.mark.django_db
+def test_a_failing_target_voids_its_environment_only(cluster, monkeypatch):
+    product = make_product()
+    broken = _env(product, "dev", namespaces=("NAMESPACE", "kaputt"))
+    fine = _env(product, "prod")
+    cluster.pods = [FakePod("web-1")]
+    real = cluster.__call__
+
+    def run(argv, **kwargs):
+        if "kaputt" in argv:
+            cluster.get_error = "Forbidden <%s>" % TOKEN
+        try:
+            return real(argv, **kwargs)
+        finally:
+            cluster.get_error = ""
+
+    from libscanner.ui import clients
+    from libscanner.ui.cluster import ClusterReader
+    monkeypatch.setattr(clients, "cluster_reader", lambda: ClusterReader("kubectl", run))
+    monkeypatch.setenv("DEFECTDOJO_TOKEN", TOKEN)
+    _check(product, broken, fine)
+
+    check = broken.checks.get()
+    assert check.sets is None
+    assert "kaputt" in check.error and "Forbidden <***>" in check.error
+    sets, checked = services.latest_sets(broken)
+    assert sets is None and checked == check.created
+    assert _sets(fine)
+
+
+@pytest.mark.django_db
+def test_an_unexpected_error_is_recorded_not_an_old_check_kept(cluster, monkeypatch, capsys):
+    product = make_product()
+    environment = _env(product)
+    cluster.pods = [FakePod("web-1")]
+    _check(product, environment)
+
+    from libscanner.ui.cluster import ClusterReader
+
+    def broken(self, target, ignored):
+        raise KeyError("name")
+
+    monkeypatch.setattr(ClusterReader, "read_target", broken)
+    _check(product, environment)
+
+    assert _sets(environment) is None
+    assert jobs.UNEXPECTED in environment.checks.get().error
+    assert "KeyError" in capsys.readouterr().err
+
+
+@pytest.mark.django_db
+def test_only_the_newest_check_of_an_environment_is_kept(cluster):
+    product = make_product()
+    one, two = _env(product, "dev"), _env(product, "prod")
+    cluster.pods = [FakePod("web-1")]
+    _check(product, one, two)
+    first = one.checks.get().pk
+    _check(product, one)
+
+    assert one.checks.get().pk != first and two.checks.count() == 1
+
+
+@pytest.mark.django_db
+def test_changed_target_voids_the_check(cluster, client):
+    product = make_product()
+    environment = _env(product)
+    cluster.pods = [FakePod("web-1")]
+    _check(product, environment)
+    environment.targets.update(namespace="anders")
+
+    assert services.latest_sets(environment) == (None, None)
+    assert "noch nicht geprüft" in client.get("/findings/").content.decode()
+
+
+@pytest.mark.django_db
+def test_settings_changed_during_the_check_void_it(cluster, monkeypatch):
+    product = make_product()
+    environment = _env(product)
+    cluster.pods = [FakePod("web-1")]
+    from libscanner.ui.cluster import ClusterReader
+    real = ClusterReader.read_target
+
+    def changing(self, target, ignored):
+        environment.targets.update(namespace="anders")
+        return real(self, target, ignored)
+
+    monkeypatch.setattr(ClusterReader, "read_target", changing)
+    _check(product, environment)
+
+    assert EnvCheck.objects.count() == 1
+    assert services.latest_sets(environment) == (None, None)
+
+
+def test_a_check_started_by_hand_runs_as_a_job(job_db, client, cluster):
+    product = make_product()
+    environment = _env(product)
+    cluster.pods = [FakePod("web-1")]
+    response = client.post("/findings/pruefen/?urteil=geladen", {"product": product.pk})
+    jobs.wait_idle(10)
+
+    assert (response.status_code, response["Location"]) == (302, "/findings/?urteil=geladen")
+    assert Job.objects.get().status == Job.DONE and _sets(environment)
+
+
+def test_a_busy_job_refuses_the_check(busy, client, cluster):
+    product = make_product()
+    _env(product)
+    response = client.post("/findings/pruefen/", {"product": product.pk})
+
+    assert "Es läuft schon ein Vorgang." in response.content.decode()
+    assert not EnvCheck.objects.exists() and not cluster.calls
+
+
+@pytest.mark.django_db
+def test_a_check_form_of_another_product_does_nothing(client, cluster):
+    product = make_product()
+    _env(product)
+    response = client.post("/findings/pruefen/", {"product": product.pk + 1})
+
+    assert "Produkt wurde inzwischen gewechselt" in response.content.decode()
+    assert not Job.objects.exists()
+
+
+def test_after_a_report_the_environments_are_checked_in_the_same_job(job_db, client, kubectl,
+                                                                     dojo, cluster):
+    product, target = _setup(dojo)
+    _findings(dojo)
+    cluster.pods = [FakePod("web-1", labels={"app": "web"})]
+    _report(client, _valid_run(client, target))
+
+    job = Job.objects.get(kind="bericht")
+    assert job.status == Job.DONE and Report.objects.count() == 1
+    assert Job.objects.filter(kind="pruefung").count() == 0
+    assert _sets(target.environment)
+
+
+def test_a_failing_check_keeps_the_report_and_is_shown(job_db, client, kubectl, dojo, cluster):
+    product, target = _setup(dojo)
+    _findings(dojo)
+    cluster.get_error = "Unable to connect <weg>"
+    _report(client, _valid_run(client, target))
+
+    job = Job.objects.get(kind="bericht")
+    assert job.status == Job.DONE and Report.objects.count() == 1
+    page = client.get("/findings/").content.decode()
+    assert "Unable to connect &lt;weg&gt;" in page
+
+
+def test_a_check_that_breaks_as_a_whole_keeps_the_report_too(job_db, client, kubectl, dojo,
+                                                             cluster, monkeypatch, capsys):
+    product, target = _setup(dojo)
+    _findings(dojo)
+    cluster.pods = [FakePod("web-1", labels={"app": "web"})]
+    run = _valid_run(client, target)
+
+    def broken(job, environments):
+        raise RuntimeError("kaputt")
+
+    monkeypatch.setattr(services, "check_environments", broken)
+    _report(client, run)
+
+    assert Job.objects.get(kind="bericht").status == Job.DONE and Report.objects.count() == 1
+    assert jobs.UNEXPECTED in client.get("/findings/").content.decode()
+    assert "RuntimeError" in capsys.readouterr().err

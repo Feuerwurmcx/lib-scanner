@@ -1,0 +1,113 @@
+{% extends "ui/base.html" %}
+{% block title %}Findings{% endblock %}
+{% block content %}
+{% if report %}<h1>{{ total }} offene{% if total == 1 %}s Finding{% else %} Findings{% endif %}</h1>
+<p class="lead">Lauf {{ report.run.pk }}, gemessen auf {{ report.run.environment_tag }}, {{ report.run.created|date:"d.m.Y H:i" }}. Bericht vom {{ report.created|date:"d.m.Y H:i" }} mit den Findings mit Tag {{ report.tag }}.</p>
+{% if reports|length > 1 %}<details class="head"><summary>Anderen Bericht zeigen</summary>
+  <ul>{% for other in reports %}
+    <li><a href="?bericht={{ other.pk }}"{% if other.pk == report.pk %} aria-current="true"{% endif %}>{{ other.created|date:"d.m.Y H:i" }}, Lauf {{ other.run.pk }}, Tag {{ other.tag }}</a>{% if other.pk == report.pk %} (angezeigt){% endif %}</li>{% endfor %}
+  </ul></details>{% endif %}
+{% else %}<h1>Findings</h1>{% endif %}
+{% include "ui/_job.html" %}
+{% if error %}<div class="card pad error" role="alert">{{ error }}</div>{% endif %}
+{% if last_check.status == "fehler" or last_check.status == "abgebrochen" %}<div class="card pad error" role="alert">
+  <strong>Die letzte Umgebungsprüfung ist nicht fertig geworden.</strong>
+  <p class="message">{{ last_check.message }}</p>
+</div>{% endif %}
+
+{% if not product %}
+<div class="card empty">Wähle zuerst in den <a href="{% url 'einstellungen' %}">Einstellungen</a> ein Produkt.</div>
+{% else %}
+
+<div class="card pad checks">
+  {% if environments %}
+  <div><h2>Umgebungsprüfung</h2>
+    <ul>{% for state in environments %}
+      <li><strong>{{ state.tag }}</strong>:
+        {% if state.error %}<span class="st bad">✗ Prüfung fehlgeschlagen</span> <span class="dim">{{ state.checked|date:"d.m.Y H:i" }}</span><div class="message">{{ state.error }}</div>
+        {% elif state.checked %}geprüft am {{ state.checked|date:"d.m.Y H:i" }}{% if state.old %} <span class="st unk">älter als 60 Minuten, wird vor dem Schließen wiederholt</span>{% endif %}
+        {% else %}<span class="st unk">? noch nicht geprüft</span>{% endif %}
+      </li>{% endfor %}
+    </ul>
+  </div>
+  <form method="post" action="{% url 'pruefen' %}{% if request.GET %}?{{ request.GET.urlencode }}{% endif %}">{% csrf_token %}
+    <input type="hidden" name="product" value="{{ product.pk }}">
+    <button class="btn">Umgebungen prüfen</button>
+  </form>
+  {% else %}
+  <p>Noch keine Umgebung angelegt, deshalb wird nichts geprüft und nichts lässt sich als „Behoben“ schließen. Leg sie in den <a href="{% url 'einstellungen' %}">Einstellungen</a> an.</p>
+  {% endif %}
+</div>
+
+{% if not report %}
+<div class="card empty">Noch kein Bericht. Erstell zuerst einen unter <a href="{% url 'laeufe' %}">Läufe</a>.</div>
+{% else %}
+
+{% if head.coverage_warnung %}<div class="card pad warn" role="note">Testabdeckung {{ head.coverage|floatformat:"-1" }} % liegt unter der Schwelle von {{ head.coverage_schwelle|floatformat:"-1" }} %. „Nie angefasst“ ist hier weniger belastbar.</div>{% endif %}
+
+<div class="split" aria-hidden="true">{% for key, name, count in tabs %}{% if count %}<span class="v-{{ key }}" style="flex:{{ count }}"></span>{% endif %}{% endfor %}</div>
+<nav class="tabs" aria-label="Filter nach Urteil">{% for key, name, count in tabs %}
+  <a class="v-{{ key }}{% if key == verdict %} on{% endif %}"{% if key == verdict %} aria-current="true"{% endif %} href="?bericht={{ report.pk }}&amp;urteil={{ key }}"><span class="dot"></span>{{ name }} <b>{{ count }}</b></a>{% endfor %}
+</nav>
+<p class="hint">{{ hint }}</p>
+{% if left_out %}<p class="hint">{% if left_out == 1 %}1 Finding wurde{% else %}{{ left_out }} Findings wurden{% endif %} seit diesem Bericht geschlossen und {% if left_out == 1 %}ist{% else %}sind{% endif %} hier ausgeblendet, siehe <a href="{% url 'verlauf' %}">Verlauf</a>.</p>{% endif %}
+
+<div class="card scroll"><table class="findings">
+  <thead><tr><th class="check"><span class="sr">Anhaken</span></th><th scope="col">Paket</th><th scope="col">Schwere</th><th scope="col">Im Finding</th>{% for state in environments %}<th scope="col">{{ state.tag }}</th>{% endfor %}</tr></thead>
+  {% for row in rows %}<tbody>
+    <tr class="pk">
+      <td class="check"><input type="checkbox" data-package autocomplete="off" aria-label="Alle Findings zu {% if row.title %}{{ row.title }}{% else %}{{ row.name }} {{ row.version|default_if_none:'' }}{% endif %}"></td>
+      <td class="pkg"><button type="button" class="exp" disabled><svg width="10" height="12" viewBox="0 0 10 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 2l4 4-4 4"/></svg><span><strong>{% if row.title %}{{ row.title }}{% else %}{{ row.name }}{% endif %}</strong><small>{% if row.title %}ohne Paketangabe{% else %}{{ row.kind }}{% endif %} · {{ row.findings|length }} Finding{{ row.findings|length|pluralize:"s" }}</small></span></button></td>
+      <td>{% for class, text in row.severities %}<span class="sev {{ class }}">{{ text }}</span>{% endfor %}</td>
+      <td class="mono">{{ row.version|default_if_none:"–" }}</td>
+      {% for tag, result in row.cells %}<td class="env">{% if not result %}<span class="dim" title="Kein Tag für diese Umgebung" aria-hidden="true">–</span><span class="sr">Kein Tag für diese Umgebung</span>
+        {% else %}{% if result.state == "weg" %}<span class="st ok">✓ weg</span>
+        {% elif result.state == "neuer" %}<span class="st ok">✓ neuer <span class="mono">{{ result.versions|join:", " }}</span></span>
+        {% elif result.state == "noch_da" %}<span class="st bad">✗ noch <span class="mono">{{ result.versions|join:", "|default:"da" }}</span></span>
+        {% else %}<span class="st unk" title="{{ result.detail }}">? nicht prüfbar</span>{% endif %}
+        {% if result.unreadable %}<details><summary>nicht lesbar: {{ result.unreadable.0 }}{% if result.unreadable|length > 1 %} und {{ result.unreadable|length|add:"-1" }} weitere{% endif %}</summary><ul>{% for path in result.unreadable %}<li>{{ path }}</li>{% endfor %}</ul></details>{% endif %}{% endif %}</td>{% endfor %}
+    </tr>
+    {% if row.results %}<tr class="fi envs"><td></td><td colspan="{{ columns|add:'-1' }}" class="small"><dl>{% for tag, result in row.cells %}{% if result %}
+      <dt>{{ tag }}</dt><dd>{% if result.state == "weg" %}nicht installiert{% elif result.state == "neuer" %}neuer, installiert ist {{ result.versions|join:", " }}{% elif result.state == "noch_da" %}noch da ({{ result.versions|join:", "|default:"Version unbekannt" }}) in {{ result.detail }}{% else %}nicht prüfbar: {{ result.detail }}{% endif %}</dd>{% endif %}{% endfor %}
+    </dl></td></tr>{% endif %}
+    {% for finding in row.findings %}<tr class="fi">
+      <td class="check"><input type="checkbox" name="finding" value="{{ finding.id }}" autocomplete="off" data-lock="{{ finding.lock }}" data-suggestion="{{ finding.suggestion }}" data-label="{{ finding.vuln_id|default:finding.title }}{% if not row.title %} ({{ row.name }}){% endif %}" aria-label="{{ finding.vuln_id|default:finding.title }} anhaken"></td>
+      <td class="who"><a href="{{ finding.url }}" target="_blank" rel="noopener noreferrer">{{ finding.vuln_id|default:"Finding in DefectDojo" }}</a><div class="dim small">{{ finding.title }}</div></td>
+      <td><span class="sev {{ finding.severity_class }}">{{ finding.severity|default:"ohne Schwere" }}</span></td>
+      <td colspan="{{ detail_span }}" class="small">
+        <div class="dim">Tags: {{ finding.tags|join:", "|default:"keine" }}</div>
+        {% if finding.evidence %}<div>Beleg{% if finding.grade == "hinweis" %} (nur Hinweis){% endif %}: {% for path in finding.evidence %}<span class="digest mono">{{ path }}</span>{% if not forloop.last %}, {% endif %}{% endfor %}</div>{% endif %}
+        {% if finding.note %}<div>{{ finding.note }}</div>{% endif %}
+        {% if finding.lock %}<div class="locked">„Behoben“ gesperrt: {{ finding.lock }}</div>{% else %}<div class="dim">„Behoben“ möglich</div>{% endif %}
+      </td>
+    </tr>{% endfor %}
+  </tbody>{% empty %}<tbody><tr><td colspan="{{ columns }}" class="empty">Hier ist nichts mehr offen.</td></tr></tbody>{% endfor %}
+</table></div>
+
+{% comment %}Closing is not built yet: no form, no route, the button stays disabled.{% endcomment %}
+<div class="card close" id="close" role="region" aria-labelledby="close-count" hidden>
+  <input type="hidden" name="product" value="{{ product.pk }}">
+  <input type="hidden" name="bericht" value="{{ report.pk }}">
+  <div class="row"><h2 id="close-count" aria-live="polite"></h2>
+    <div class="seg" role="radiogroup" aria-label="Grund">
+      <label><input type="radio" name="grund" value="Behoben" autocomplete="off">Behoben</label>
+      <label><input type="radio" name="grund" value="False Positive" autocomplete="off">False Positive</label>
+      <label><input type="radio" name="grund" value="Out of Scope" autocomplete="off">Out of Scope</label>
+    </div></div>
+  <p class="msg bad" id="close-locked" hidden>„Behoben“ ist gesperrt:</p>
+  <ul class="locks" id="close-locks" hidden></ul>
+  <textarea name="kommentar" id="close-comment" aria-label="Kommentar" autocomplete="off" placeholder="Warum schließt du das? Der Kommentar steht danach in DefectDojo."></textarea>
+  <div class="row"><span class="msg" id="close-msg">Das Schließen ist noch nicht eingebaut.</span><button type="button" class="btn" aria-describedby="close-msg" disabled>In DefectDojo schließen</button></div>
+  <p class="note">Der Kommentar geht an jedes angehakte Finding. Beim Schließen können verknüpfte Jira-Tickets mitgeändert werden.</p>
+</div>
+
+<div class="card pad gaps">
+  <h2>Was Bericht und Prüfung nicht sehen</h2>
+  <ul>{% for gap in gaps %}
+    <li>{{ gap }}</li>{% endfor %}{% for gap in head.luecken %}
+    <li>{{ gap }}</li>{% endfor %}
+  </ul>
+</div>
+{% endif %}
+{% endif %}
+{% endblock %}

@@ -1,15 +1,16 @@
-"""The pages. Findings and history are placeholders for now."""
+"""The pages. The history is a placeholder for now."""
 import ipaddress
 import urllib.parse
 
 from django.db import transaction
 from django.db.models import Prefetch
-from django.http import JsonResponse
+from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST, require_safe
 
 from libscanner.kubectl import CollectError
-from libscanner.verdict import VERDICTS
+from libscanner.verdict import SEVERITIES, VERDICTS
 from libscanner.ui import clients, jobs, services
 from libscanner.ui.dojo import DojoError
 from libscanner.ui.forms import (AddressForm, EnvironmentForm, PlainTagForm, ReportForm,
@@ -22,9 +23,30 @@ _CHANGED = ("Die Umgebung wurde inzwischen geändert. Öffne die Einstellungen n
             "deine Änderung noch einmal ein.")
 _SWITCHED = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts gespeichert."
 _BUSY = "Es läuft schon ein Vorgang."
+_SWITCHED_CHECK = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts geprüft."
 _VERDICT_NAMES = {"nicht_im_image": "Nicht im Image", "nie_angefasst": "Nie angefasst",
                   "geladen": "Geladen", "nicht_zuordenbar": "Nicht zuordenbar",
                   "nur_gelesen": "Nur gelesen"}
+_VERDICT_HINTS = {
+    "nicht_im_image": "Das gemessene Image enthält diese Version nicht. Hier lohnt sich das "
+                      "Schließen am meisten.",
+    "nie_angefasst": "Installiert, aber die App hat im Test keine Datei daraus geöffnet. "
+                     "Kandidaten zum Entfernen aus dem Image.",
+    "nicht_zuordenbar": "Zu wenig Belege für ein Urteil.",
+    "nur_gelesen": "Die App hat Dateien daraus gelesen, im Test aber keinen Code daraus "
+                   "benutzt.",
+    "geladen": "Der Code wurde im Test benutzt. Diese zuerst beheben.",
+}
+# what a check cannot see, whatever the report says
+_CHECK_GAPS = (
+    "Workloads, die gerade nicht laufen (CronJobs), sieht die Prüfung nicht. Das gilt auch "
+    "für Workloads, die auf null skaliert sind.",
+    "Container mit gleichem Image und gleichen Einstellungen werden nur einmal gelesen. "
+    "Pakete, die erst beim Start eines Containers installiert werden oder auf einem Volume "
+    "liegen, können dabei fehlen.",
+    "Neuer heißt nicht, dass die Lücke behoben ist: Betrifft das CVE auch die neue Version, "
+    "meldet der Scanner dafür ein eigenes Finding.",
+)
 
 
 # --- runs ------------------------------------------------------------------------
@@ -137,9 +159,93 @@ def _placeholder(request, title):
     return render(request, "ui/placeholder.html", {"title": title})
 
 
+# --- findings ---------------------------------------------------------------------
+
+def _chosen_report(request, product):
+    """``(the report to show or None, all reports)``; 404 for one of another product."""
+    reports = Report.objects.filter(run__product=product).order_by("-pk")
+    wanted = request.GET.get("bericht")
+    if wanted is None:
+        report = reports.select_related("run__product").first()
+    elif wanted.isascii() and wanted.isdigit() and len(wanted) < 19:
+        report = get_object_or_404(reports.select_related("run__product"), pk=int(wanted))
+    else:
+        raise Http404
+    return report, list(reports.defer("data").select_related("run"))
+
+
+def _severities(findings):
+    """``(css class, "2 High")`` per severity, the worst first."""
+    counts = {}
+    for finding in findings:
+        counts[finding.severity] = counts.get(finding.severity, 0) + 1
+    order = sorted(counts, key=lambda s: (SEVERITIES.index(s) if s in SEVERITIES
+                                          else len(SEVERITIES), s))
+    return [(s if s in SEVERITIES else "", "%d %s" % (counts[s], s or "ohne Schwere"))
+            for s in order]
+
+
+def _shown_rows(data, verdict):
+    """The rows of one verdict, ready for the columns of the environments."""
+    rows = [r for r in data.rows if r.verdict == verdict]
+    for row in rows:
+        row.severities = _severities(row.findings)
+        row.cells = [(state.tag, row.results.get(state.tag)) for state in data.environments]
+        for finding in row.findings:
+            finding.severity_class = finding.severity if finding.severity in SEVERITIES else ""
+    return rows
+
+
+def _findings_page(request, error=""):
+    """Asks neither DefectDojo nor the cluster."""
+    product = Config.load().product
+    context = {"product": product, "error": error,
+               "job": Job.objects.filter(status=Job.RUNNING).first(),
+               "poll": request.method != "POST"}
+    if not product:
+        return render(request, "ui/findings.html", context)
+    report, reports = _chosen_report(request, product)
+    context.update(
+        report=report, reports=reports,
+        last_check=product.jobs.filter(kind="pruefung").order_by("-pk").first())
+    if not report:
+        context["environments"] = [services.environment_state(e) for e in
+                                   product.environments.order_by("pk")]
+        return render(request, "ui/findings.html", context)
+
+    data = services.findings_of(report)
+    order = list(reversed(VERDICTS))  # "Nicht im Image" first
+    counts = {v: sum(len(r.findings) for r in data.rows if r.verdict == v) for v in order}
+    verdict = request.GET.get("urteil")
+    if verdict not in order:
+        verdict = next((v for v in order if counts[v]), order[0])
+    rows = _shown_rows(data, verdict)
+    context.update(
+        environments=data.environments, left_out=data.left_out, rows=rows,
+        total=sum(counts.values()), verdict=verdict,
+        tabs=[(v, _VERDICT_NAMES[v], counts[v]) for v in order],
+        hint=_VERDICT_HINTS[verdict], head=report.data["kopf"], gaps=_CHECK_GAPS,
+        # columns of the table: tick, package, severity, version, one per environment
+        detail_span=1 + len(data.environments), columns=4 + len(data.environments))
+    return render(request, "ui/findings.html", context)
+
+
 @require_safe
 def findings(request):
-    return _placeholder(request, "Findings")
+    return _findings_page(request)
+
+
+@require_POST
+def check_now(request):
+    product = _current_product(request)
+    if not product:
+        return _findings_page(request, error=_SWITCHED_CHECK)
+    try:
+        services.start_check(product)
+    except jobs.Busy:
+        return _findings_page(request, error=_BUSY)
+    kept = [(k, request.GET[k]) for k in ("bericht", "urteil") if k in request.GET]
+    return redirect(reverse("findings") + ("?" + urllib.parse.urlencode(kept) if kept else ""))
 
 
 @require_safe

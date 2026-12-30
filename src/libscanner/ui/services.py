@@ -3,9 +3,13 @@ import hashlib
 import json
 import os
 import time
-from typing import Any, Callable, Iterable, List, Optional, Tuple
+import urllib.parse
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 
 from libscanner.collect import collect
@@ -13,12 +17,17 @@ from libscanner.findings import Finding
 from libscanner.report import DEFAULT_THRESHOLD, report_of
 from libscanner.rundir import InvalidRun, load_run
 from libscanner.ui import clients, jobs
-from libscanner.ui.models import ClusterTarget, Job, Product, Report, Run
+from libscanner.ui.cluster import ClusterReader, PackageSet, Target
+from libscanner.ui.models import (ClusterTarget, Closure, EnvCheck, Environment, Job, Product,
+                                  Report, Run, environment_signature)
+from libscanner.ui.rules import EnvResult, comment_line, evaluate, lock_reason
 
 
 # The settings page shows both lists on every call; asking takes a while.
 _KEEP_SECONDS = 60
 _PRODUCTS_TIMEOUT = 10
+# an older check is repeated before a finding is closed as fixed
+CHECK_MAX_AGE = timedelta(minutes=60)
 _kept = {}  # type: dict  # what -> (key, time, list); only successful answers
 
 
@@ -202,5 +211,246 @@ def start_report(run: Run, tag: str, coverage: float, image_digest: Optional[str
     """Raises jobs.Busy."""
     def work(job: Job) -> None:
         create_report(job, run, tag, coverage, image_digest)
+        _check_after_report(job)
 
     return jobs.start(run.product, "bericht", work)
+
+
+# --- the check of the environments ----------------------------------------------
+
+_NO_PODS = "keine laufenden Pods"
+
+
+def _target_name(target: Target) -> str:
+    name = "Ziel %s/%s" % (target.context, target.namespace)
+    return "%s (%s)" % (name, target.selector) if target.selector else name
+
+
+def _read_environment(reader: ClusterReader, targets: Sequence[Target],
+                      ignored: Sequence[str]) -> Tuple[Optional[List[dict]], str]:
+    """``(PackageSets as dicts, "")``, or ``(None, why)`` if a target cannot be read."""
+    contexts = {}  # namespace -> contexts it is read in
+    for target in targets:
+        contexts.setdefault(target.namespace, set()).add(target.context)
+    sets, errors = [], []
+    for target in targets:
+        try:
+            found = reader.read_target(target, ignored)
+        except Exception as exc:  # whatever it is: an older check must not stay
+            reason = str(exc)
+            if not isinstance(exc, jobs.KNOWN_ERRORS):
+                jobs.print_traceback()
+                reason = jobs.UNEXPECTED
+            errors.append("%s: %s" % (_target_name(target), reason))
+            continue
+        if not found:
+            # it must not vanish behind the containers of another target
+            found = [PackageSet(_target_name(target), None, None,
+                                {"rpm": _NO_PODS, "pypi": _NO_PODS}, [])]
+        elif len(targets) > 1:  # pods of two targets can have the same name
+            prefix = target.namespace
+            if len(contexts[prefix]) > 1:
+                prefix = "%s/%s" % (target.context, prefix)
+            for one in found:
+                one.label = "%s/%s" % (prefix, one.label)
+        sets.extend(found)
+    if errors:
+        return None, clients.scrub("; ".join(errors))
+    return _scrubbed([s.to_dict() for s in sets]), ""
+
+
+def _store_check(environment_id: int, signature: str, sets: Optional[list],
+                 error: str) -> None:
+    """The new check replaces the older ones of the environment."""
+    with transaction.atomic():
+        if not Environment.objects.filter(pk=environment_id).exists():
+            return  # deleted meanwhile
+        check = EnvCheck.objects.create(environment_id=environment_id, signature=signature,
+                                        sets=sets, error=error)
+        EnvCheck.objects.filter(environment_id=environment_id).exclude(pk=check.pk).delete()
+
+
+def check_environments(job: Job, environments: Sequence[Environment]) -> None:
+    """Read what is installed in each environment and store it as its EnvCheck.
+
+    An environment that cannot be read gets a check with the reason.
+    """
+    reader = clients.cluster_reader()  # one for all: the same image is read once
+    for number, one in enumerate(environments, 1):
+        jobs.report_progress(job, "Prüfe Umgebung %d von %d: %s"
+                             % (number, len(environments), one.tag))
+        # targets, ignored containers and signature of one moment: if the
+        # settings change from here on, this check does not count for them
+        with transaction.atomic():
+            environment = Environment.objects.filter(pk=one.pk).first()
+            if environment is None:
+                continue
+            targets = [t.to_target() for t in environment.targets.all()]
+            ignored = environment.ignored_containers
+        signature = environment_signature(targets, ignored)
+        sets, error = _read_environment(reader, targets, ignored)
+        _store_check(environment.pk, signature, sets, error)
+
+
+def _check_after_report(job: Job) -> None:
+    """The report exists by now; nothing here may take that back."""
+    environments = list(job.product.environments.all())
+    if not environments:
+        return
+    try:
+        check_environments(job, environments)
+    except Exception:
+        jobs.print_traceback()
+        # an older check must not pass for the one that failed
+        for environment in environments:
+            _store_check(environment.pk, environment.signature(), None, jobs.UNEXPECTED)
+
+
+def start_check(product: Product) -> Job:
+    """Raises jobs.Busy."""
+    def work(job: Job) -> None:
+        check_environments(job, list(job.product.environments.all()))
+
+    return jobs.start(product, "pruefung", work)
+
+
+@dataclass
+class EnvState:
+    """What the last check of an environment is worth now.
+
+    ``checked`` is None if there is no check that counts. ``sets`` is None then,
+    and also if the check failed, which ``error`` explains.
+    """
+
+    environment: Environment
+    sets: Optional[List[PackageSet]]
+    checked: Optional[datetime]
+    error: str = ""
+
+    @property
+    def tag(self) -> str:
+        return self.environment.tag
+
+    @property
+    def old(self) -> bool:
+        return self.checked is not None and timezone.now() - self.checked > CHECK_MAX_AGE
+
+    def result(self, kind: Optional[str], name: Optional[str],
+               version: Optional[str]) -> EnvResult:
+        if self.error:
+            return EnvResult("unklar", (), "Prüfung fehlgeschlagen: %s" % self.error, ())
+        return evaluate(kind, name, version, self.sets)
+
+
+def environment_state(environment: Environment) -> EnvState:
+    check = environment.checks.order_by("-pk").first()
+    if check is None or check.signature != environment.signature():
+        return EnvState(environment, None, None)
+    if check.sets is None or check.error:
+        return EnvState(environment, None, check.created, check.error or jobs.UNEXPECTED)
+    return EnvState(environment, [PackageSet.from_dict(s) for s in check.sets], check.created)
+
+
+def latest_sets(environment: Environment
+                ) -> Tuple[Optional[List[PackageSet]], Optional[datetime]]:
+    """``(None, None)`` without a check that counts, ``(None, time)`` if it failed."""
+    state = environment_state(environment)
+    return state.sets, state.checked
+
+
+# --- findings ---------------------------------------------------------------------
+
+@dataclass
+class FindingRow:
+    id: str
+    vuln_id: str
+    severity: str
+    title: str
+    tags: List[str]
+    evidence: List[str]
+    url: str
+    lock: str  # why it must not be closed as fixed; "" if it may be
+    suggestion: str  # comment for "Behoben", "" if there is none
+    note: str = ""
+    grade: str = ""
+
+
+@dataclass
+class PackageRow:
+    """The findings on one package, version and verdict.
+
+    A finding without a package has a row of its own; ``title`` is set then.
+    """
+
+    kind: Optional[str]
+    name: Optional[str]
+    version: Optional[str]
+    verdict: str
+    findings: List[FindingRow] = field(default_factory=list)
+    results: Dict[str, EnvResult] = field(default_factory=dict)  # by environment
+    title: str = ""
+
+
+@dataclass
+class FindingsData:
+    rows: List[PackageRow]
+    environments: List[EnvState]  # in the order they were created
+    left_out: int  # findings closed since the report
+
+
+def findings_of(report: Report) -> FindingsData:
+    """The findings of a report as they stand now, with the results of the checks."""
+    product = report.run.product
+    # one JSON to parse per environment, however many findings there are
+    states = [environment_state(e) for e in
+              product.environments.order_by("pk").prefetch_related("targets")]
+    environments = [s.tag for s in states]
+    plain = {p.tag for p in product.plain_tags.all()}
+    closed = set(product.closures.filter(
+        status__in=(Closure.CLOSED, Closure.SENT), created__gt=report.created
+    ).values_list("finding_id", flat=True))
+
+    rows, known = [], {}  # known: (kind, name, version) -> results by environment
+    by_key = {}  # type: Dict[tuple, Tuple[PackageRow, List[dict]]]
+    left_out = 0
+    for number, entry in enumerate(report.data["findings"]):
+        if entry["finding_id"] in closed:
+            left_out += 1
+            continue
+        kind, name, version = entry["type"], entry["name"], entry["version"]
+        key = (kind, name, version, entry["urteil"])
+        if not kind or not name:
+            key = (number,)
+        if key not in by_key:
+            row = PackageRow(kind, name, version, entry["urteil"],
+                             title="" if kind and name else entry["title"])
+            by_key[key] = (row, [])
+            rows.append(row)
+        by_key[key][1].append(entry)
+
+    for row, entries in by_key.values():
+        package = (row.kind, row.name, row.version)
+        results = known.setdefault(package, {})
+        tags = {tag for entry in entries for tag in entry["tags"]}
+        for state in states:
+            if state.tag in tags:
+                if state.tag not in results:
+                    results[state.tag] = state.result(*package)
+                row.results[state.tag] = results[state.tag]
+        for entry in entries:
+            own = {tag: row.results[tag] for tag in entry["tags"] if tag in row.results}
+            suggestion = ""
+            if row.name and row.version:
+                suggestion = comment_line(row.name, row.version, own)
+            row.findings.append(FindingRow(
+                id=entry["finding_id"], vuln_id=entry["vuln_id"], severity=entry["severity"],
+                title=entry["title"], tags=entry["tags"], evidence=entry["beleg"],
+                url="%s/finding/%s" % (product.dojo_url,
+                                       urllib.parse.quote(entry["finding_id"], safe="")),
+                lock=lock_reason(entry["tags"], environments, plain, own),
+                suggestion=suggestion, note=entry["hinweis"], grade=entry["beleg_guete"]))
+    return FindingsData(rows, states, left_out)
+
+
+def package_rows(report: Report) -> List[PackageRow]:
+    return findings_of(report).rows
