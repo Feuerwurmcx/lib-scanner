@@ -185,6 +185,12 @@ tr.pk .locked{font-size:.8rem;white-space:nowrap}
 .locks{max-height:7.5rem;overflow-y:auto;margin:.5rem 0 0;padding-left:1.1rem;font-size:.85rem;color:var(--bad);overflow-wrap:anywhere}
 .close .msg.bad{margin-top:.7rem}
 .close .note{margin-top:.5rem;font-size:.85rem;color:var(--dim)}
+/* only for the reasons that a new scan does not undo */
+.close .stays{display:none}
+.close:has([data-stays]:checked) .stays{display:inline}
+.closing p,.closing ul{margin-top:.5rem}
+.closing ul{padding-left:1.1rem;overflow-wrap:anywhere}
+.closing li+li{margin-top:.4rem}
 .gaps{font-size:.9rem;color:var(--dim)}
 .gaps h2{color:var(--ink)}
 

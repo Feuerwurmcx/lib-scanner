@@ -4,11 +4,12 @@ import json
 import os
 import time
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from django.conf import settings
+from django.db import Error as DatabaseError
 from django.db import transaction
 from django.utils import timezone
 
@@ -16,8 +17,10 @@ from libscanner.collect import collect
 from libscanner.findings import Finding
 from libscanner.report import DEFAULT_THRESHOLD, report_of
 from libscanner.rundir import InvalidRun, load_run
+from libscanner.verdict import normalize_name, normalize_version
 from libscanner.ui import clients, jobs
 from libscanner.ui.cluster import ClusterReader, PackageSet, Target
+from libscanner.ui.dojo import REASONS, CloseResult, DojoError, DojoFinding
 from libscanner.ui.models import (ClusterTarget, Closure, EnvCheck, Environment, Job, Product,
                                   Report, Run, environment_signature)
 from libscanner.ui.rules import EnvResult, comment_line, evaluate, lock_reason
@@ -448,6 +451,18 @@ class FindingsData:
     left_out: int  # findings closed since the report
 
 
+def finding_url(product: Product, finding_id: str) -> str:
+    """The page of a finding in DefectDojo."""
+    return "%s/finding/%s" % (product.dojo_url, urllib.parse.quote(finding_id, safe=""))
+
+
+def _sent_since(report: Report):
+    """Closures sent since the report: their findings are not offered again, and
+    not sent again either. DefectDojo may not know better yet."""
+    return report.run.product.closures.filter(
+        status__in=(Closure.CLOSED, Closure.SENT), created__gt=report.created)
+
+
 def findings_of(report: Report) -> FindingsData:
     """The findings of a report as they stand now, with the results of the checks."""
     product = report.run.product
@@ -456,9 +471,7 @@ def findings_of(report: Report) -> FindingsData:
               product.environments.order_by("pk").prefetch_related("targets")]
     environments = [s.tag for s in states]
     plain = {p.tag for p in product.plain_tags.all()}
-    closed = set(product.closures.filter(
-        status__in=(Closure.CLOSED, Closure.SENT), created__gt=report.created
-    ).values_list("finding_id", flat=True))
+    closed = set(_sent_since(report).values_list("finding_id", flat=True))
 
     rows, known = [], {}  # known: (kind, name, version) -> results by environment
     by_key = {}  # type: Dict[tuple, Tuple[PackageRow, List[dict]]]
@@ -495,8 +508,7 @@ def findings_of(report: Report) -> FindingsData:
             row.findings.append(FindingRow(
                 id=entry["finding_id"], vuln_id=entry["vuln_id"], severity=entry["severity"],
                 title=entry["title"], tags=entry["tags"], evidence=entry["beleg"],
-                url="%s/finding/%s" % (product.dojo_url,
-                                       urllib.parse.quote(entry["finding_id"], safe="")),
+                url=finding_url(product, entry["finding_id"]),
                 lock=lock_reason(entry["tags"], environments, plain, own),
                 suggestion=suggestion, note=entry["hinweis"], grade=entry["beleg_guete"]))
     return FindingsData(rows, states, left_out)
@@ -504,3 +516,283 @@ def findings_of(report: Report) -> FindingsData:
 
 def package_rows(report: Report) -> List[PackageRow]:
     return findings_of(report).rows
+
+
+# --- closing ------------------------------------------------------------------------
+
+_FIXED = REASONS[0]
+_TOO_OLD = "Die Prüfung ist inzwischen älter als 60 Minuten"
+_NOT_REPEATED = ("Die wiederholte Prüfung wurde nicht gespeichert, oder die Umgebung wurde "
+                 "inzwischen geändert")
+
+
+class _Stop(Exception):
+    """Nothing more may be sent: the database cannot be written, or DefectDojo
+    refuses the token."""
+
+
+def _package_text(kind: Optional[str], name: Optional[str], version: Optional[str]) -> str:
+    if not name and not version:
+        return "ohne Paketangabe"
+    return " ".join(p for p in ("/".join(p for p in (kind, name) if p), version) if p)
+
+
+def _difference(entry: dict, now: DojoFinding) -> str:
+    """Why the finding is no longer the one of the report; "" if it is."""
+    if not now.active:
+        return "Das Finding ist in DefectDojo nicht mehr aktiv."
+    before = (entry["type"], entry["name"], entry["version"])
+    # the report went through the same scrubbing
+    after = tuple(_scrubbed([now.finding.type, now.finding.name, now.finding.version]))
+
+    def key(kind, name, version):
+        return (kind, normalize_name(kind, name) if name else None,
+                normalize_version(kind, version) if version else None)
+
+    if key(*before) == key(*after):
+        return ""
+    return "Das Finding nennt inzwischen etwas anderes als der Bericht: %s statt %s." % (
+        _package_text(*after), _package_text(*before))
+
+
+class _Closing:
+    """One order: the chosen findings of a report, one reason, one comment."""
+
+    def __init__(self, job: Job, report: Report, entries: List[dict], reason: str,
+                 comment: str) -> None:
+        self._job, self._report, self._entries = job, report, entries
+        self._product = report.run.product
+        self._reason, self._comment = reason, comment
+        self._client = clients.dojo_client(self._product.dojo_url)
+        self._pending = list(entries)  # those without a row of this job
+        # environments whose check is repeated by this job, and since when
+        self._repeated = set()  # type: Collection[int]
+        self._repeated_since = None  # type: Optional[datetime]
+        self._repeat_error = ""
+
+    def run(self) -> None:
+        total = len(self._entries)
+        try:
+            findings = []
+            for number, entry in enumerate(self._entries, 1):
+                self._progress("Lese Finding %d von %d" % (number, total))
+                findings.append(self._read(entry))
+            if self._reason == _FIXED:
+                self._repeat_checks({tag for f in findings if f for tag in f.finding.tags})
+            for number, entry in enumerate(self._entries, 1):
+                if entry in self._pending:
+                    self._progress("Finding %d von %d" % (number, total))
+                    self._close(entry)
+        except _Stop as stop:
+            left = len(self._pending)
+            text = str(stop)
+            if left:
+                text += " %s nicht versucht." % ("1 Finding wurde" if left == 1
+                                                 else "%d Findings wurden" % left)
+            raise ValueError(text)
+
+    def _progress(self, text: str) -> None:
+        try:
+            jobs.report_progress(self._job, text)
+        except Exception as exc:
+            jobs.print_traceback()
+            raise _Stop("Der Stand ließ sich nicht speichern: %s." % exc)
+
+    def _read(self, entry: dict) -> Optional[DojoFinding]:
+        """The finding as it is now; None if it cannot be closed, which is stored."""
+        try:
+            now = self._client.finding(entry["finding_id"])
+        except DojoError as exc:
+            if exc.status == 401:
+                raise _Stop(str(exc))
+            self._store(entry, Closure.FAILED, "Das Finding ließ sich nicht lesen. %s" % exc)
+            return None
+        difference = _difference(entry, now)
+        if difference:
+            self._store(entry, Closure.SKIPPED, difference)
+            return None
+        return now
+
+    def _repeat_checks(self, tags: Collection[str]) -> None:
+        """Check the environments again whose last check does not count or is too old."""
+        self._repeated_since = timezone.now()
+        try:
+            states = [environment_state(e) for e in self._product.environments.order_by("pk")
+                      if e.tag in tags]
+            repeat = [s.environment for s in states if s.checked is None or s.error or s.old]
+            self._repeated = {e.pk for e in repeat}
+            if repeat:
+                check_environments(self._job, repeat)
+        except Exception as exc:  # not a reason to stop: without a new check they lock
+            jobs.print_traceback()
+            self._repeat_error = "Die Prüfung ließ sich nicht wiederholen: %s" % exc
+
+    def _judge(self, now: Finding) -> Tuple[str, dict]:
+        """``(why it must not be closed or "", evidence)``, from the settings, the
+        checks and the tags of this moment."""
+        fixed = self._reason == _FIXED
+        states = [environment_state(e) for e in
+                  self._product.environments.order_by("pk").prefetch_related("targets")]
+        plain = {p.tag for p in self._product.plain_tags.all()}
+        results, evidence = {}, {}
+        for state in states:
+            if state.tag not in now.tags:
+                continue
+            result = state.result(now.type, now.name, now.version)
+            if fixed:
+                result = self._counting(state, result)
+            results[state.tag] = result
+            evidence[state.tag] = {
+                "state": result.state, "versions": list(result.versions),
+                "detail": result.detail, "unreadable": list(result.unreadable),
+                "checked": state.checked.isoformat() if state.checked else None}
+        lock = lock_reason(now.tags, [s.tag for s in states], plain, results) if fixed else ""
+        return lock, {"required": fixed, "environments": evidence}
+
+    def _counting(self, state: EnvState, result: EnvResult) -> EnvResult:
+        """``result``, unless its check must not be relied on."""
+        if state.environment.pk in self._repeated and (
+                state.checked is None or state.checked < self._repeated_since):
+            return replace(result, state="unklar", detail=self._repeat_error or _NOT_REPEATED)
+        if state.old and result.state in ("weg", "neuer"):
+            return replace(result, state="unklar", detail=_TOO_OLD)
+        return result
+
+    def _close(self, entry: dict) -> None:
+        now = self._read(entry)
+        if now is None:
+            return
+        try:
+            # one transaction: the settings cannot change between decision and row
+            with transaction.atomic():
+                if _sent_since(self._report).filter(finding_id=entry["finding_id"]).exists():
+                    lock, evidence = ("Das Finding wurde seit diesem Bericht schon abgeschickt. "
+                                      "Ist es noch offen, erstell einen neuen Bericht."), {}
+                else:
+                    lock, evidence = self._judge(now.finding)
+                row = self._create(entry, Closure.SKIPPED if lock else Closure.SENT, lock,
+                                   evidence)
+        except DatabaseError as exc:
+            raise self._not_stored(entry, exc)
+        except Exception:
+            jobs.print_traceback()
+            self._store(entry, Closure.FAILED, "Nicht abgeschickt. %s" % jobs.UNEXPECTED)
+            return
+        self._pending.remove(entry)
+        if not lock:
+            self._send(entry, row)
+
+    def _send(self, entry: dict, row: Closure) -> None:
+        try:
+            result = self._client.close(entry["finding_id"], self._reason, self._comment)
+        except Exception:  # nobody knows how far it got
+            jobs.print_traceback()
+            result = CloseResult(False, "Stand unklar. %s" % jobs.UNEXPECTED, unclear=True)
+        status = (Closure.CLOSED if result.ok else Closure.SENT if result.unclear
+                  else Closure.FAILED)
+        try:
+            Closure.objects.filter(pk=row.pk).update(status=status,
+                                                     message=clients.scrub(result.message))
+        except Exception as exc:
+            jobs.print_traceback()
+            raise _Stop("%s wurde abgeschickt, das Ergebnis ließ sich aber nicht speichern: %s. "
+                        "Das Ergebnis war: %s" % (closure_label(row), exc, result.message))
+        if result.token_refused:
+            raise _Stop("DefectDojo lehnt den Token ab (HTTP 401).")
+
+    def _create(self, entry: dict, status: str, message: str, evidence: dict) -> Closure:
+        return Closure.objects.create(
+            product=self._product, job=self._job, finding_id=entry["finding_id"],
+            vuln_id=entry["vuln_id"], package=entry["name"] or "",
+            version=entry["version"] or "", reason=self._reason, comment=self._comment,
+            evidence=_scrubbed(evidence), status=status, message=clients.scrub(message))
+
+    def _store(self, entry: dict, status: str, message: str) -> None:
+        """The row of a finding that is not sent."""
+        try:
+            self._create(entry, status, message, {})
+        except Exception as exc:
+            raise self._not_stored(entry, exc)
+        self._pending.remove(entry)
+
+    def _not_stored(self, entry: dict, error: Exception) -> _Stop:
+        jobs.print_traceback()
+        return _Stop("%s wurde nicht abgeschickt, weil sich das nicht speichern ließ: %s."
+                     % (_label(entry["vuln_id"], entry["name"], entry["finding_id"]), error))
+
+
+def close_findings(job: Job, report: Report, finding_ids: Sequence[str], reason: str,
+                   comment: str) -> None:
+    """Close the findings in DefectDojo, one after the other, each at most once.
+
+    Every finding gets a Closure with what became of it, and it is written
+    before anything is sent. Raises DojoError or ValueError if the rest was
+    not tried.
+    """
+    wanted = set(finding_ids)
+    entries = {e["finding_id"]: e for e in report.data["findings"] if e["finding_id"] in wanted}
+    if (not wanted or len(entries) != len(wanted) or reason not in REASONS
+            or not comment.strip() or clients.contains_token(comment)):
+        raise ValueError("Der Auftrag passt nicht zum Bericht. Es wurde nichts geschlossen.")
+    chosen = [entries[i] for i in dict.fromkeys(finding_ids)]
+    _Closing(job, report, chosen, reason, comment).run()
+
+
+def start_closing(report: Report, finding_ids: Sequence[str], reason: str, comment: str) -> Job:
+    """Raises jobs.Busy."""
+    return jobs.start(report.run.product, "schliessen",
+                      lambda job: close_findings(job, report, finding_ids, reason, comment))
+
+
+def _label(vuln_id: str, package: Optional[str], finding_id: str) -> str:
+    text = vuln_id or "Finding %s" % finding_id
+    return "%s (%s)" % (text, package) if package else text
+
+
+def closure_label(closure: Closure) -> str:
+    """What a page calls the finding of a closure."""
+    return _label(closure.vuln_id, closure.package, closure.finding_id)
+
+
+@dataclass
+class ClosingResults:
+    """The findings of a closing with one outcome, by message."""
+
+    title: str
+    failed: bool
+    messages: List[Tuple[str, List[Tuple[str, str]]]]  # message, [(label, url)]
+
+
+@dataclass
+class ClosingSummary:
+    job: Job
+    reason: str
+    closed: int
+    others: List[ClosingResults]
+    open: Dict[str, str]  # finding id -> why it was not closed
+
+
+def last_closing(product: Product) -> Optional[ClosingSummary]:
+    """What the last closing did; None if there is a report since, or while it runs."""
+    job = product.jobs.filter(kind="schliessen").order_by("-pk").first()
+    if (job is None or job.status == Job.RUNNING
+            or Report.objects.filter(run__product=product, created__gt=job.started).exists()):
+        return None
+    rows = list(job.closures.order_by("pk"))
+    others = []
+    for status, title in ((Closure.SENT, "unklar, in DefectDojo nachsehen"),
+                          (Closure.FAILED, "fehlgeschlagen"),
+                          (Closure.SKIPPED, "übersprungen")):
+        messages = {}  # type: Dict[str, List[Tuple[str, str]]]
+        for row in rows:
+            if row.status == status:
+                messages.setdefault(row.message, []).append(
+                    (closure_label(row), finding_url(product, row.finding_id)))
+        if messages:
+            count = sum(len(found) for found in messages.values())
+            others.append(ClosingResults("%d %s" % (count, title), status == Closure.FAILED,
+                                         list(messages.items())))
+    return ClosingSummary(
+        job, rows[0].reason if rows else "",
+        sum(1 for r in rows if r.status in (Closure.CLOSED, Closure.REOPENED)), others,
+        {r.finding_id: r.message for r in rows if r.status in (Closure.FAILED, Closure.SKIPPED)})

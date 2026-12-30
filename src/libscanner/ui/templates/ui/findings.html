@@ -10,6 +10,7 @@
 {% else %}<h1>Findings</h1>{% endif %}
 {% include "ui/_job.html" %}
 {% if error %}<div class="card pad error" role="alert">{{ error }}</div>{% endif %}
+{% include "ui/_closing.html" %}
 {% include "ui/_unfinished.html" %}
 
 {% if not product %}
@@ -49,11 +50,12 @@
 <p class="hint">{{ hint }}</p>
 {% if left_out %}<p class="hint">{% if left_out == 1 %}1 Finding wurde{% else %}{{ left_out }} Findings wurden{% endif %} seit diesem Bericht geschlossen oder abgeschickt und {% if left_out == 1 %}ist{% else %}sind{% endif %} hier ausgeblendet, siehe <a href="{% url 'verlauf' %}">Verlauf</a>.</p>{% endif %}
 
+<form method="post" id="close-form" action="{% url 'schliessen' %}?bericht={{ report.pk }}&amp;urteil={{ verdict }}">{% csrf_token %}
 <div class="card scroll"><table class="findings">
   <thead><tr><th class="check"><span class="sr">Anhaken</span></th><th scope="col">Paket</th><th scope="col">Schwere</th><th scope="col">Im Finding</th>{% for state in environments %}<th scope="col">{{ state.tag }}</th>{% endfor %}</tr></thead>
   {% for row in rows %}<tbody>
     <tr class="pk">
-      <td class="check"><input type="checkbox" data-package autocomplete="off" aria-label="Alle Findings zu {% if row.title %}{{ row.title }}{% else %}{{ row.name }} {{ row.version|default_if_none:'' }}{% endif %}"></td>
+      <td class="check"><input type="checkbox" data-package autocomplete="off" disabled aria-label="Alle Findings zu {% if row.title %}{{ row.title }}{% else %}{{ row.name }} {{ row.version|default_if_none:'' }}{% endif %}"></td>
       <td class="pkg"><button type="button" class="exp" disabled><svg width="10" height="12" viewBox="0 0 10 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 2l4 4-4 4"/></svg><span><strong>{% if row.title %}{{ row.title }}{% else %}{{ row.name }}{% endif %}</strong><small>{% if row.title %}ohne Paketangabe{% else %}{{ row.kind }}{% endif %} · {{ row.findings|length }} Finding{{ row.findings|length|pluralize:"s" }}</small></span></button></td>
       <td>{% for class, text in row.severities %}<span class="sev {{ class }}">{{ text }}</span>{% endfor %}</td>
       <td><span class="mono">{{ row.version|default_if_none:"–" }}</span>{% if row.locked %}<div class="locked">{{ row.locked }}</div>{% endif %}</td>
@@ -68,7 +70,7 @@
       <dt>{{ tag }}</dt><dd>{% if result.state == "weg" %}nicht installiert{% elif result.state == "neuer" %}neuer, installiert ist {{ result.versions|join:", " }}{% elif result.state == "noch_da" %}noch da ({{ result.versions|join:", "|default:"Version unbekannt" }}) in {{ result.detail }}{% else %}nicht prüfbar: {{ result.detail }}{% endif %}</dd>{% endif %}{% endfor %}
     </dl></td></tr>{% endif %}
     {% for finding in row.findings %}<tr class="fi">
-      <td class="check"><input type="checkbox" name="finding" value="{{ finding.id }}" autocomplete="off" data-lock="{{ finding.lock }}" data-suggestion="{{ finding.suggestion }}" data-label="{{ finding.vuln_id|default:finding.title }}{% if not row.title %} ({{ row.name }}){% endif %}" aria-label="{{ finding.vuln_id|default:finding.title }} anhaken"></td>
+      <td class="check"><input type="checkbox" name="finding" value="{{ finding.id }}" autocomplete="off"{% if finding.id in ticked %} checked{% endif %} data-lock="{{ finding.lock }}" data-suggestion="{{ finding.suggestion }}" data-label="{{ finding.vuln_id|default:finding.title }}{% if not row.title %} ({{ row.name }}){% endif %}" aria-label="{{ finding.vuln_id|default:finding.title }} anhaken"></td>
       <td class="who"><a href="{{ finding.url }}" target="_blank" rel="noopener noreferrer">{{ finding.vuln_id|default:"Finding in DefectDojo" }}</a><div class="dim small">{{ finding.title }}</div></td>
       <td><span class="sev {{ finding.severity_class }}">{{ finding.severity|default:"ohne Schwere" }}</span></td>
       <td colspan="{{ detail_span }}" class="small">
@@ -76,27 +78,29 @@
         {% if finding.evidence %}<div>Beleg{% if finding.grade == "hinweis" %} (nur Hinweis){% endif %}: {% for path in finding.evidence %}<span class="digest mono">{{ path }}</span>{% if not forloop.last %}, {% endif %}{% endfor %}</div>{% endif %}
         {% if finding.note %}<div>{{ finding.note }}</div>{% endif %}
         {% if finding.lock %}<div class="locked">„Behoben“ gesperrt: {{ finding.lock }}</div>{% else %}<div class="dim">„Behoben“ möglich</div>{% endif %}
+        {% if finding.not_closed %}<div class="locked">Zuletzt nicht geschlossen: {{ finding.not_closed }}</div>{% endif %}
       </td>
     </tr>{% endfor %}
   </tbody>{% empty %}<tbody><tr><td colspan="{{ columns }}" class="empty">Hier ist nichts mehr offen.</td></tr></tbody>{% endfor %}
 </table></div>
 
-{% comment %}Closing is not built yet: no form, no route, the button stays disabled.{% endcomment %}
-<div class="card close" id="close" role="region" aria-labelledby="close-count" hidden>
+{% comment %}Usable without ui.js, which hides the bar as long as nothing is ticked.{% endcomment %}
+<div class="card close" id="close" role="region" aria-labelledby="close-count">
   <input type="hidden" name="product" value="{{ product.pk }}">
   <input type="hidden" name="bericht" value="{{ report.pk }}">
-  <div class="row"><h2 id="close-count" aria-live="polite"></h2>
+  <div class="row"><h2 id="close-count" aria-live="polite">Angehakte Findings</h2>
     <div class="seg" role="radiogroup" aria-label="Grund">
-      <label><input type="radio" name="grund" value="Behoben" autocomplete="off">Behoben</label>
-      <label><input type="radio" name="grund" value="False Positive" autocomplete="off">False Positive</label>
-      <label><input type="radio" name="grund" value="Out of Scope" autocomplete="off">Out of Scope</label>
+      <label><input type="radio" name="grund" value="Behoben" autocomplete="off"{% if reason == "Behoben" %} checked{% endif %}>Behoben</label>
+      <label><input type="radio" name="grund" value="False Positive" autocomplete="off" data-stays{% if reason == "False Positive" %} checked{% endif %}>False Positive</label>
+      <label><input type="radio" name="grund" value="Out of Scope" autocomplete="off" data-stays{% if reason == "Out of Scope" %} checked{% endif %}>Out of Scope</label>
     </div></div>
   <p class="msg bad" id="close-locked" hidden>„Behoben“ ist gesperrt:</p>
   <ul class="locks" id="close-locks" hidden></ul>
-  <textarea name="kommentar" id="close-comment" aria-label="Kommentar" autocomplete="off" placeholder="Warum schließt du das? Der Kommentar steht danach in DefectDojo."></textarea>
-  <div class="row"><span class="msg" id="close-msg">Das Schließen ist noch nicht eingebaut.</span><button type="button" class="btn" aria-describedby="close-msg" disabled>In DefectDojo schließen</button></div>
-  <p class="note">Der Kommentar geht an jedes angehakte Finding. Beim Schließen können verknüpfte Jira-Tickets mitgeändert werden.</p>
+  <textarea name="kommentar" id="close-comment" aria-label="Kommentar" autocomplete="off" placeholder="Warum schließt du das? Der Kommentar steht danach in DefectDojo.">{{ comment }}</textarea>
+  <div class="row"><span class="msg" id="close-msg">Der Kommentar geht an jedes angehakte Finding.</span><button type="submit" class="btn" id="close-go" aria-describedby="close-msg close-note">Angehakte Findings schließen</button></div>
+  <p class="note" id="close-note">Status und Kommentar gehen an DefectDojo. Verknüpfte Jira-Tickets können sich mitändern. <span class="stays">Bleibt auch bei neuen Scans geschlossen.</span></p>
 </div>
+</form>
 
 <div class="card pad gaps">
   <h2>Was Bericht und Prüfung nicht sehen</h2>

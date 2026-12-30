@@ -203,7 +203,7 @@ def test_redirect_to_login_page_is_not_success(fake):
 def test_everything_redirected_is_unclear(fake):
     fake.redirect = {"close", "finding"}
     result = client(fake).close("7", "Behoben", NOTE)
-    assert result.ok is False
+    assert result.ok is False and result.unclear is True
     assert "unklar" in result.message and "umgeleitet" in result.message
     assert not any("/login" in r for r in fake.requests)
 
@@ -229,9 +229,27 @@ def test_timeout_and_no_answer_afterwards(fake):
     fake.stall = "after"
     fake.status_after_close = 500
     result = client(fake, timeout=0.3).close("7", "Behoben", NOTE)
-    assert result.ok is False
+    assert (result.ok, result.unclear, result.token_refused) == (False, True, False)
     assert "unklar" in result.message
     assert len(posts(fake)) == 1
+
+
+@pytest.mark.parametrize("refused,unclear", [(("close", "finding"), False), (("finding",), True)])
+def test_a_refused_token_is_told_apart(fake, refused, unclear):
+    fake.status = {kind: 401 for kind in refused}
+    api = client(fake)
+    result = api.close("7", "Behoben", NOTE)
+    assert (result.ok, result.unclear, result.token_refused) == (False, unclear, True)
+    with pytest.raises(DojoError) as error:
+        api.finding("7")
+    assert error.value.status == 401
+
+
+@pytest.mark.parametrize("status", [400, 403])
+def test_a_refused_request_is_neither_unclear_nor_about_the_token(fake, status):
+    fake.status["close"] = status
+    result = client(fake).close("7", "Behoben", NOTE)
+    assert (result.ok, result.unclear, result.token_refused) == (False, False, False)
 
 
 MAY_STILL_HAPPEN = (

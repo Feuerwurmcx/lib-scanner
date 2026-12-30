@@ -56,8 +56,14 @@ if (bar) {
   const comment = document.getElementById("close-comment");
   const locked = document.getElementById("close-locked");
   const list = document.getElementById("close-locks");
-  let chosen = "";      // the reason the user picked, "" if none
-  let typed = false;    // the comment is the user's own
+  const go = document.getElementById("close-go");
+  const message = document.getElementById("close-msg");
+  const hint = message.textContent;
+  // A refused form comes back with its ticks, reason and comment.
+  const restored = reasons.find((radio) => radio.checked);
+  let chosen = restored ? restored.value : "";   // the reason the user picked, "" if none
+  let typed = comment.value.trim() !== "";       // the comment is the user's own
+  let sending = false;                           // the form is on its way
 
   const plural = (n, one, many) => n === 1 ? "1 " + one : n + " " + many;
 
@@ -100,6 +106,16 @@ if (bar) {
     document.getElementById("close-count").textContent = ticked.length
       ? plural(ticked.length, "Finding", "Findings") + " aus " + plural(packages, "Zeile", "Zeilen")
       : "";
+    go.textContent = plural(ticked.length, "Finding", "Findings") + " schließen";
+    ready();
+  };
+
+  // Only a help: the server decides again, with the state of that moment.
+  const ready = () => {
+    const missing = !reasons.some((radio) => radio.checked) ? "Wähle einen Grund."
+      : !comment.value.trim() ? "Schreib einen Kommentar." : "";
+    message.textContent = missing || hint;
+    go.disabled = sending || missing !== "" || !boxes.some((box) => box.checked);
   };
 
   for (const group of groups) {
@@ -111,8 +127,9 @@ if (bar) {
       for (const row of rows) row.hidden = !open;
     };
     button.disabled = false;
+    group.querySelector("input[data-package]").disabled = false;
     button.addEventListener("click", () => show(button.getAttribute("aria-expanded") !== "true"));
-    show(false);
+    show(group.querySelector('input[name="finding"]:checked') !== null);
   }
   document.addEventListener("change", (event) => {
     const target = event.target;
@@ -129,13 +146,21 @@ if (bar) {
   });
   comment.addEventListener("input", () => {
     typed = comment.value.trim() !== "";
+    ready();
   });
 
   // Ask before ticks or an own comment are lost: a tab, another report, a new
   // check. Not when the form that holds the bar is sent.
-  let sending = false;
   document.addEventListener("submit", (event) => {
-    if (event.target.contains(bar)) sending = true;
+    if (!event.target.contains(bar)) return;
+    if (sending) event.preventDefault(); // a second click while the first is on its way
+    sending = true;
+    ready();
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (!event.persisted) return; // back in the history, to the page as it was left
+    sending = false;
+    ready();
   });
   window.addEventListener("beforeunload", (event) => {
     if (!sending && (typed || boxes.some((box) => box.checked))) {
@@ -143,4 +168,6 @@ if (bar) {
       event.returnValue = "";
     }
   });
+
+  update();
 }

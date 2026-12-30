@@ -35,11 +35,13 @@ _NO_ENDPOINT = ("Diese DefectDojo-Version bietet das Schließen über die "
 class DojoError(Exception):
     """DefectDojo could not be asked; the text is German and without the token."""
 
+    status = None  # type: Optional[int]  # of the HTTP answer, if that is what failed
+
 
 class _RequestFailed(DojoError):
     def __init__(self, message: str, status: Optional[int] = None) -> None:
         super().__init__(message)
-        self.status = status  # None: no HTTP answer at all
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -52,8 +54,13 @@ class DojoFinding:
 
 @dataclass(frozen=True)
 class CloseResult:
+    """``unclear``: the request may have been carried out, but the finding could
+    not be read afterwards. ``token_refused``: HTTP 401, others would fail too."""
+
     ok: bool
     message: str
+    unclear: bool = False
+    token_refused: bool = False
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -131,7 +138,8 @@ class DojoClient:
         except _RequestFailed as exc:
             failure = exc
         if failure and failure.status and 400 <= failure.status < 500:
-            return CloseResult(False, self._refusal(finding_id, failure))
+            return CloseResult(False, self._refusal(finding_id, failure),
+                               token_refused=failure.status == 401)
         return self._read_back(finding_id, reason, failure)
 
     def _read_back(self, finding_id: str, reason: str,
@@ -143,7 +151,7 @@ class DojoClient:
             return CloseResult(False, (
                 "Stand unklar: Ob das Finding geschlossen ist, ließ sich nicht "
                 "prüfen. %s%s Sieh in DefectDojo nach, bevor du es erneut "
-                "versuchst." % (exc, sent)))
+                "versuchst." % (exc, sent)), unclear=True, token_refused=exc.status == 401)
         flag = _REASON_FLAGS.get(reason)
         if state.active:
             message = "Nicht geschlossen: Das Finding ist noch aktiv." + sent

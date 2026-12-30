@@ -9,8 +9,9 @@ from typing import Optional
 
 from django import forms
 
+from libscanner.ui import clients
 from libscanner.ui.cluster import Target
-from libscanner.ui.dojo import DojoError, checked_base
+from libscanner.ui.dojo import REASONS, DojoError, checked_base
 
 
 def _has_control_characters(value: str) -> bool:
@@ -203,3 +204,29 @@ class ReportForm(forms.Form):
                                            "Trag den Digest ein, für den der Bericht gelten "
                                            "soll.")
         return data
+
+
+class CloseForm(forms.Form):
+    """Findings of the report that is handed in, to be closed with one comment."""
+
+    finding = forms.MultipleChoiceField(error_messages={
+        "required": "Hak mindestens ein Finding an.",
+        "invalid_choice": "Ein angehaktes Finding steht nicht in diesem Bericht."})
+    grund = forms.ChoiceField(choices=[(r, r) for r in REASONS], error_messages={
+        "required": "Wähle einen Grund.", "invalid_choice": "Wähle einen Grund."})
+    kommentar = forms.CharField(error_messages={"required": "Schreib einen Kommentar."})
+
+    def __init__(self, *args, report, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.fields["finding"].choices = [
+            (f["finding_id"], f["finding_id"]) for f in report.data["findings"]]
+
+    def clean_finding(self) -> list:
+        return list(dict.fromkeys(self.cleaned_data["finding"]))
+
+    def clean_kommentar(self) -> str:
+        comment = self.cleaned_data["kommentar"]
+        if clients.contains_token(comment):
+            raise forms.ValidationError("Der Kommentar enthält den Wert von DEFECTDOJO_TOKEN. "
+                                        "Er wurde deshalb verworfen.")
+        return comment.replace("\r\n", "\n")  # browsers send CRLF

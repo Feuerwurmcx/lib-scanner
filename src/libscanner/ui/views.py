@@ -13,8 +13,8 @@ from libscanner.kubectl import CollectError
 from libscanner.verdict import SEVERITIES, VERDICTS
 from libscanner.ui import clients, jobs, services
 from libscanner.ui.dojo import DojoError
-from libscanner.ui.forms import (AddressForm, EnvironmentForm, PlainTagForm, ReportForm,
-                                   RunForm, TargetFormSet)
+from libscanner.ui.forms import (AddressForm, CloseForm, EnvironmentForm, PlainTagForm,
+                                   ReportForm, RunForm, TargetFormSet)
 from libscanner.ui.models import (ClusterTarget, Config, Environment, Job, PlainTag, Product,
                                   Report, Run, environment_signature)
 
@@ -24,6 +24,9 @@ _CHANGED = ("Die Umgebung wurde inzwischen geändert. Öffne die Einstellungen n
 _SWITCHED = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts gespeichert."
 _BUSY = "Es läuft schon ein Vorgang."
 _SWITCHED_CHECK = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts geprüft."
+_SWITCHED_CLOSE = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts geschlossen."
+_NO_REPORT = ("Diesen Bericht gibt es für das gewählte Produkt nicht. Es wurde nichts "
+              "geschlossen.")
 _VERDICT_NAMES = {"nicht_im_image": "Nicht im Image", "nie_angefasst": "Nie angefasst",
                   "geladen": "Geladen", "nicht_zuordenbar": "Nicht zuordenbar",
                   "nur_gelesen": "Nur gelesen"}
@@ -210,8 +213,11 @@ def _shown_rows(data, verdict):
     return rows
 
 
-def _findings_page(request, error="", switched=False):
-    """Asks neither DefectDojo nor the cluster."""
+def _findings_page(request, error="", switched=False, form=None, report=None):
+    """Asks neither DefectDojo nor the cluster.
+
+    ``form`` is a refused CloseForm for ``report``: its input is on the page again.
+    """
     product = Config.load().product
     context = {"product": product, "error": error,
                "job": Job.objects.filter(status=Job.RUNNING).first(),
@@ -222,8 +228,11 @@ def _findings_page(request, error="", switched=False):
     query = request.GET.copy()
     if switched:
         query.pop("bericht", None)
+    if report:
+        query["bericht"] = str(report.pk)
     report, reports = _chosen_report(query.get("bericht"), product)
-    context.update(report=report, reports=reports, query=query.urlencode())
+    closing = services.last_closing(product)
+    context.update(report=report, reports=reports, query=query.urlencode(), closing=closing)
     if not report:
         states = [services.environment_state(e) for e in product.environments.order_by("pk")]
         context.update(environments=states,
@@ -237,6 +246,9 @@ def _findings_page(request, error="", switched=False):
     if verdict not in order:
         verdict = next((v for v in order if counts[v]), order[0])
     rows = _shown_rows(data, verdict)
+    for row in rows:
+        for finding in row.findings:
+            finding.not_closed = closing.open.get(finding.id, "") if closing else ""
     context.update(
         environments=data.environments, left_out=data.left_out, rows=rows,
         unfinished=services.unfinished_check(product, data.environments),
@@ -245,7 +257,17 @@ def _findings_page(request, error="", switched=False):
         hint=_VERDICT_HINTS[verdict], head=report.data["kopf"], gaps=_CHECK_GAPS,
         # columns of the table: tick, package, severity, version, one per environment
         detail_span=1 + len(data.environments), columns=4 + len(data.environments))
+    if form:
+        comment = form.data.get("kommentar", "")
+        context.update(ticked=form.data.getlist("finding"), reason=form.data.get("grund"),
+                       # the token must not be on any page
+                       comment="" if clients.contains_token(comment) else comment)
     return render(request, "ui/findings.html", context)
+
+
+def _back_to_findings(request):
+    kept = [(k, request.GET[k]) for k in ("bericht", "urteil") if k in request.GET]
+    return redirect(reverse("findings") + ("?" + urllib.parse.urlencode(kept) if kept else ""))
 
 
 @require_safe
@@ -262,8 +284,30 @@ def check_now(request):
         services.start_check(product)
     except jobs.Busy:
         return _findings_page(request, error=_BUSY)
-    kept = [(k, request.GET[k]) for k in ("bericht", "urteil") if k in request.GET]
-    return redirect(reverse("findings") + ("?" + urllib.parse.urlencode(kept) if kept else ""))
+    return _back_to_findings(request)
+
+
+@require_POST
+def close(request):
+    product = _current_product(request)
+    if not product:
+        return _findings_page(request, error=_SWITCHED_CLOSE, switched=True)
+    wanted = request.POST.get("bericht")
+    ids = Report.objects.filter(run__product=product).values_list("pk", flat=True)
+    pk = next((pk for pk in ids if str(pk) == wanted), None)
+    if pk is None:
+        return _findings_page(request, error=_NO_REPORT, switched=True)
+    report = Report.objects.select_related("run__product").get(pk=pk)
+    form = CloseForm(request.POST, report=report)
+    if not form.is_valid():
+        errors = [text for field in form.errors.values() for text in field]
+        return _findings_page(request, error=" ".join(errors), form=form, report=report)
+    data = form.cleaned_data
+    try:
+        services.start_closing(report, data["finding"], data["grund"], data["kommentar"])
+    except jobs.Busy:
+        return _findings_page(request, error=_BUSY, form=form, report=report)
+    return _back_to_findings(request)
 
 
 @require_safe

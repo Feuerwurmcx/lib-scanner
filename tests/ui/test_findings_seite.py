@@ -275,18 +275,6 @@ def test_foreign_text_is_escaped(client):
         assert "&lt;b&gt;x" in page and "&lt;i&gt;Fehler" in page
 
 
-def test_the_close_bar_has_no_action_yet(client):
-    product = make_product()
-    _report(product, [_finding(1)])
-    page = _page(client)
-
-    button = re.search(r"<button[^>]*>In DefectDojo schließen</button>", page).group(0)
-    assert "disabled" in button and 'type="button"' in button
-    assert re.findall(r'name="grund" value="([^"]*)"', page) == [
-        "Behoben", "False Positive", "Out of Scope"]
-    assert 'name="kommentar"' in page
-
-
 def test_the_newest_report_unless_another_is_chosen(client):
     product = make_product()
     old = _report(product, [_finding(1)])

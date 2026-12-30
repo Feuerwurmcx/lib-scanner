@@ -34,6 +34,10 @@ def kubectl_runner() -> Callable:
     return subprocess.run
 
 
+def contains_token(text: str) -> bool:
+    return token_is_set() and os.environ[_TOKEN].strip() in text
+
+
 def scrub(text: str) -> str:
     """Text from outside, fit for the database, a page or the terminal.
 

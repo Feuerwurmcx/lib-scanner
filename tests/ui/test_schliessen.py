@@ -1,0 +1,750 @@
+"""Closing findings: what reaches DefectDojo, what is stored, what the page says."""
+import html
+import re
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from django.db import OperationalError, connection
+from django.test import Client
+from django.utils import timezone
+
+from conftest import TOKEN, make_product
+from fake_dojo import fake_finding
+from fakes import FakeContainer, FakePod
+from libscanner.ui import jobs, services
+from libscanner.ui.models import Closure, EnvCheck, Job, PlainTag
+from test_findings_seite import _boxes, _check, _env, _finding, _report
+
+CLOSE = "/findings/schliessen/"
+NEW = {"python313": ["3.13.18-1.1"]}
+OLD = {"python313": ["3.13.15-1.1"]}
+COMMENT = "Im Image ist eine neuere Version."
+TITLE = "CVE-BEISPIEL-%s | app | rpm/python313:3.13.16"
+STAYS = "Bleibt auch bei neuen Scans geschlossen."
+HINT = ("Status und Kommentar gehen an DefectDojo. Verknüpfte Jira-Tickets können sich "
+        "mitändern.")
+
+
+def _setup(dojo, tags=(["dev"],)):
+    """A product and its report, with the same findings 1, 2, ... in DefectDojo."""
+    product = make_product(url=dojo.url)
+    dojo.findings = {n: fake_finding(n, TITLE % n, tags=list(t)) for n, t in enumerate(tags, 1)}
+    report = _report(product, [_finding(n, tags=t) for n, t in enumerate(tags, 1)])
+    return product, report
+
+
+def _post(client, report, ids, reason="Behoben", comment=COMMENT, query="", **more):
+    data = {"product": report.run.product_id, "bericht": report.pk, "finding": ids,
+            "grund": reason, "kommentar": comment}
+    data.update(more)
+    response = client.post(CLOSE + query, data)
+    jobs.wait_idle(10)
+    return response
+
+
+def _close(client, report, ids, *args, **kwargs):
+    response = _post(client, report, ids, *args, **kwargs)
+    assert response.status_code == 302, _text(response)
+    return Job.objects.filter(kind="schliessen").latest("pk")
+
+
+def _text(response):
+    return html.unescape(response.content.decode())
+
+
+def _page(client, query=""):
+    return _text(client.get("/findings/" + query))
+
+
+def _rows():
+    return {c.finding_id: (c.status, c.message) for c in Closure.objects.order_by("pk")}
+
+
+def _posts(dojo):
+    return [r for r in dojo.requests if r.startswith("POST")]
+
+
+@pytest.fixture
+def broken_table(job_db):
+    """``broken_table("INSERT", "2")``: the database refuses that for finding 2."""
+    table = Closure._meta.db_table
+
+    def refuse(action, finding_id):
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE TRIGGER kaputt BEFORE %s ON %s WHEN NEW.finding_id = '%s' "
+                           "BEGIN SELECT RAISE(ABORT, 'Platte voll'); END"
+                           % (action, table, finding_id))
+
+    yield refuse
+    jobs.wait_idle(10)
+    with connection.cursor() as cursor:
+        cursor.execute("DROP TRIGGER IF EXISTS kaputt")
+
+
+# --- the decision ----------------------------------------------------------------
+
+def test_fixed_everywhere_is_closed_with_comment_and_evidence(job_db, client, dojo, cluster):
+    product, report = _setup(dojo, [["dev", "prod"]])
+    dev = _check(_env(product, "dev"), rpm=NEW)
+    _check(_env(product, "prod"), rpm={})
+    job = _close(client, report, ["1"])
+
+    assert (job.status, job.message) == (Job.DONE, "")
+    assert dojo.notes == {1: [COMMENT]}
+    assert dojo.closes == [{"is_mitigated": True, "false_p": False, "out_of_scope": False,
+                            "note": COMMENT}]
+    row = Closure.objects.get()
+    assert (row.status, row.finding_id, row.vuln_id, row.package, row.version) == (
+        Closure.CLOSED, "1", "CVE-BEISPIEL-1", "python313", "3.13.16")
+    assert (row.product, row.job, row.reason, row.comment) == (product, job, "Behoben", COMMENT)
+    assert row.evidence["required"] is True
+    assert row.evidence["environments"] == {
+        "dev": {"state": "neuer", "versions": ["3.13.18-1.1"], "detail": "", "unreadable": [],
+                "checked": dev.created.isoformat()},
+        "prod": {"state": "weg", "versions": [], "detail": "", "unreadable": [],
+                 "checked": product.environments.get(tag="prod").checks.get()
+                 .created.isoformat()}}
+    assert not cluster.calls  # fresh enough
+
+
+def test_an_old_version_in_prod_locks_on_the_server(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev", "prod"]])
+    _check(_env(product, "dev"), rpm=NEW)
+    _check(_env(product, "prod"), rpm=OLD)
+    _close(client, report, ["1"])
+
+    assert _rows() == {"1": (Closure.SKIPPED, "läuft noch in prod")}
+    assert Closure.objects.get().evidence["environments"]["prod"]["versions"] == ["3.13.15-1.1"]
+    assert not _posts(dojo)
+    assert set(_boxes(client.get("/findings/").content.decode())) == {"1"}
+
+
+@pytest.mark.parametrize("reason,flag", [("False Positive", "false_p"),
+                                         ("Out of Scope", "out_of_scope")])
+def test_the_other_reasons_need_no_check(job_db, client, dojo, cluster, reason, flag):
+    product, report = _setup(dojo, [["dev", "unbekannt"]])
+    _check(_env(product, "dev"), rpm=OLD, age=300)
+    _close(client, report, ["1"], reason)
+
+    assert dojo.findings[1][flag] and not dojo.findings[1]["active"]
+    row = Closure.objects.get()
+    assert row.status == Closure.CLOSED
+    assert row.evidence["required"] is False
+    assert row.evidence["environments"]["dev"]["state"] == "noch_da"
+    assert not cluster.calls
+
+
+@pytest.mark.parametrize("pods,status", [
+    (FakeContainer(rpm=[{"name": "python313", "version": "3.13.15", "release": "1.1"}]),
+     Closure.SKIPPED),
+    (FakeContainer(), Closure.CLOSED)])
+def test_an_old_check_is_repeated_and_the_new_one_counts(job_db, client, dojo, cluster, pods,
+                                                         status):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW if status == Closure.SKIPPED else OLD, age=61)
+    cluster.pods = [FakePod("web-1", [pods])]
+    _close(client, report, ["1"])
+
+    assert cluster.calls
+    assert Closure.objects.get().status == status
+    assert len(dojo.closes) == (status == Closure.CLOSED)
+
+
+def test_a_check_of_59_minutes_is_not_repeated(job_db, client, dojo, cluster):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW, age=59)
+    _close(client, report, ["1"])
+
+    assert not cluster.calls and Closure.objects.get().status == Closure.CLOSED
+
+
+@pytest.mark.parametrize("before", ["missing", "failed", "void"])
+def test_a_check_that_does_not_count_is_made_once_for_all(job_db, client, dojo, cluster, before):
+    product, report = _setup(dojo, [["dev"], ["dev"], ["dev", "prod"]])
+    dev, prod = _env(product, "dev"), _env(product, "prod")
+    _env(product, "preprod")  # of no finding
+    _check(prod, rpm=NEW)
+    if before != "missing":
+        _check(dev, rpm=NEW, error="kein Zugriff" if before == "failed" else "")
+    if before == "void":  # a namespace added after the report
+        dev.targets.create(context="kontext", namespace="zweiter")
+    cluster.pods = [FakePod("web-1"), FakePod("web-2", namespace="zweiter")]
+    _close(client, report, ["1", "2", "3"])
+
+    assert {c.status for c in Closure.objects.all()} == {Closure.CLOSED}
+    listings = [c for c in cluster.calls if "pods" in c]
+    assert len(listings) == (2 if before == "void" else 1)
+
+
+def test_an_added_namespace_with_the_old_version_locks(job_db, client, dojo, cluster):
+    product, report = _setup(dojo)
+    dev = _env(product, "dev")
+    _check(dev, rpm=NEW)
+    dev.targets.create(context="kontext", namespace="zweiter")
+    cluster.pods = [FakePod("web-1"), FakePod("web-2", [FakeContainer(
+        digest="sha256:bbb",
+        rpm=[{"name": "python313", "version": "3.13.16", "release": "1"}])], "zweiter")]
+    _close(client, report, ["1"])
+
+    assert Closure.objects.get().status == Closure.SKIPPED and not _posts(dojo)
+
+
+def test_a_failed_repetition_is_the_reason_at_the_finding(job_db, client, dojo, cluster):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW, age=61)
+    cluster.get_error = "Unable to connect <weg>"
+    job = _close(client, report, ["1"])
+
+    status, message = _rows()["1"]
+    assert status == Closure.SKIPPED and "Unable to connect <weg>" in message
+    assert job.status == Job.DONE and not _posts(dojo)
+    assert "Unable to connect &lt;weg&gt;" in client.get("/findings/").content.decode()
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_a_repetition_that_was_not_stored_does_not_count(job_db, client, dojo, cluster, capsys,
+                                                         monkeypatch, raises):
+    """The old check says "neuer"; it must not pass for the new one."""
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW, age=61)
+    cluster.pods = [FakePod("web-1")]
+
+    def store(*args):
+        # as if it had become fresh, but from before the repetition
+        EnvCheck.objects.update(created=timezone.now() - timedelta(minutes=5))
+        if raises:
+            raise OperationalError("database is locked")
+
+    monkeypatch.setattr(services, "_store_check", store)
+    _close(client, report, ["1"])
+
+    status, message = _rows()["1"]
+    assert status == Closure.SKIPPED and not _posts(dojo)
+    assert "in dev nicht prüfbar" in message
+    assert ("database is locked" in message) == raises
+    assert ("OperationalError" in capsys.readouterr().err) == raises
+
+
+def test_a_check_that_gets_too_old_meanwhile_locks(job_db, client, dojo, cluster):
+    product, report = _setup(dojo, [["dev"], ["dev"]])
+    _check(_env(product, "dev"), rpm=NEW, age=59)
+
+    def before(kind, finding_id):
+        if kind == "close":
+            EnvCheck.objects.update(created=timezone.now() - timedelta(minutes=61))
+            connection.close()
+
+    dojo.before = before
+    _close(client, report, ["1", "2"])
+
+    assert _rows()["1"][0] == Closure.CLOSED
+    assert _rows()["2"][0] == Closure.SKIPPED
+    assert "Die Prüfung ist inzwischen älter als 60 Minuten" in _rows()["2"][1]
+    assert dojo.notes == {1: [COMMENT]} and not cluster.calls
+
+
+def test_a_tag_that_is_not_classified_locks(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev", "beispiel-modul"], ["dev", "neu"]])
+    _check(_env(product, "dev"), rpm=NEW)
+    PlainTag.objects.create(product=product, tag="beispiel-modul")
+    _close(client, report, ["1", "2"])
+
+    assert _rows()["1"][0] == Closure.CLOSED
+    assert _rows()["2"] == (Closure.SKIPPED, "Tag neu ist nicht eingeordnet")
+
+
+# --- the finding has changed -------------------------------------------------------
+
+@pytest.mark.parametrize("change,text", [
+    ({"active": False}, "nicht mehr aktiv"),
+    ({"title": "CVE-BEISPIEL-1 | app | rpm/libcurl4:3.13.16"}, "rpm/libcurl4 3.13.16"),
+    ({"title": "CVE-BEISPIEL-1 | app | rpm/python313:3.13.17"}, "rpm/python313 3.13.17"),
+    ({"title": "Ohne Paket"}, "ohne Paketangabe"),
+    ({"title": "CVE-BEISPIEL-1 | app | pypi/python313:3.13.16"}, "pypi/python313 3.13.16")])
+@pytest.mark.parametrize("reason", ["Behoben", "False Positive"])
+def test_a_finding_that_changed_is_skipped(job_db, client, dojo, change, text, reason):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW)
+    dojo.findings[1].update(change)
+    _close(client, report, ["1"], reason)
+
+    status, message = _rows()["1"]
+    assert status == Closure.SKIPPED and text in message
+    assert not _posts(dojo)
+
+
+def test_the_same_package_written_differently_is_not_a_change(job_db, client, dojo):
+    product = make_product(url=dojo.url)
+    dojo.findings = {1: fake_finding(1, "X | app | pypi/Beispiel_Paket:1.0", tags=["dev"])}
+    report = _report(product, [_finding(1, kind="pypi", name="beispiel-paket", version="1.0")])
+    _check(_env(product, "dev"), pypi={"beispiel-paket": ["1.1"]})
+    _close(client, report, ["1"])
+
+    assert Closure.objects.get().status == Closure.CLOSED
+
+
+def test_a_tag_added_since_the_report_counts(job_db, client, dojo):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW)
+    _check(_env(product, "prod"), rpm=OLD)
+    dojo.findings[1]["tags"] = ["dev", "prod"]
+    _close(client, report, ["1"])
+
+    assert _rows() == {"1": (Closure.SKIPPED, "läuft noch in prod")} and not _posts(dojo)
+
+
+def test_tags_changed_between_the_two_readings_count(job_db, client, dojo):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW)
+    _check(_env(product, "prod"), rpm=OLD)
+    readings = []
+
+    def before(kind, finding_id):
+        readings.append(kind)
+        if len(readings) == 2:
+            dojo.findings[1]["tags"] = ["dev", "prod"]
+
+    dojo.before = before
+    _close(client, report, ["1"])
+
+    assert readings == ["finding", "finding"]
+    assert _rows() == {"1": (Closure.SKIPPED, "läuft noch in prod")}
+
+
+def test_a_finding_defectdojo_no_longer_has_does_not_stop_the_others(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev"], ["dev"]])
+    _check(_env(product, "dev"), rpm=NEW)
+    del dojo.findings[1]
+    job = _close(client, report, ["1", "2"])
+
+    assert job.status == Job.DONE
+    assert _rows()["1"][0] == Closure.FAILED and "HTTP 404" in _rows()["1"][1]
+    assert _rows()["2"][0] == Closure.CLOSED
+
+
+# --- sending -------------------------------------------------------------------------
+
+def test_the_row_is_there_as_sent_when_the_post_arrives(job_db, client, dojo):
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW)
+    seen = []
+
+    def before(kind, finding_id):
+        if kind == "close":
+            seen.extend(Closure.objects.values_list("finding_id", "status", "comment"))
+            connection.close()
+
+    dojo.before = before
+    _close(client, report, ["1"])
+
+    assert seen == [("1", Closure.SENT, COMMENT)]
+    assert Closure.objects.get().status == Closure.CLOSED
+
+
+def test_without_the_row_nothing_is_sent(broken_table, client, dojo, capsys):
+    product, report = _setup(dojo, [["dev"]] * 3)
+    _check(_env(product, "dev"), rpm=NEW)
+    broken_table("INSERT", "2")
+    job = _close(client, report, ["1", "2", "3"])
+
+    assert dojo.notes == {1: [COMMENT]} and len(_posts(dojo)) == 1
+    assert set(_rows()) == {"1"}
+    assert job.status == Job.FAILED
+    assert "CVE-BEISPIEL-2" in job.message and "Platte voll" in job.message
+    assert "2 Findings wurden nicht versucht." in job.message
+    page = _page(client)
+    assert job.message in page and "1 geschlossen" in page
+    assert "Platte voll" in capsys.readouterr().err
+
+
+def test_a_result_that_cannot_be_stored_stays_sent_and_is_named(broken_table, client, dojo,
+                                                                capsys):
+    product, report = _setup(dojo, [["dev"]] * 3)
+    _check(_env(product, "dev"), rpm=NEW)
+    broken_table("UPDATE", "2")
+    job = _close(client, report, ["1", "2", "3"])
+
+    assert dojo.notes == {1: [COMMENT], 2: [COMMENT]}
+    assert {i: s for i, (s, _) in _rows().items()} == {"1": Closure.CLOSED, "2": Closure.SENT}
+    assert job.status == Job.FAILED
+    assert "CVE-BEISPIEL-2" in job.message and "Geschlossen als Behoben." in job.message
+    assert "1 Finding wurde nicht versucht." in job.message
+    assert "in DefectDojo nachsehen" in _page(client)
+    capsys.readouterr()
+
+
+def test_one_that_fails_does_not_stop_the_others(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev"]] * 3)
+    _check(_env(product, "dev"), rpm=NEW)
+
+    def before(kind, finding_id):
+        dojo.status = {"close": 500} if finding_id == 2 else {}
+
+    dojo.before = before
+    job = _close(client, report, ["1", "2", "3"])
+
+    assert job.status == Job.DONE and dojo.notes == {1: [COMMENT], 3: [COMMENT]}
+    assert [s for s, _ in _rows().values()] == [Closure.CLOSED, Closure.FAILED, Closure.CLOSED]
+    assert "HTTP 500" in _rows()["2"][1]
+    assert len(_posts(dojo)) == 3  # nothing twice
+    page = client.get("/findings/").content.decode()
+    assert set(_boxes(page)) == {"2"}
+    assert "2 geschlossen" in page and "1 fehlgeschlagen" in page and "HTTP 500" in page
+
+
+def test_an_unclear_result_stays_sent(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev"], ["dev"]])
+    _check(_env(product, "dev"), rpm=NEW)
+
+    def before(kind, finding_id):
+        # only the reading after the close request of the first finding
+        dojo.status = {"finding": 500} if kind == "finding" and len(dojo.closes) == 1 \
+            and finding_id == 1 else {}
+
+    dojo.before = before
+    job = _close(client, report, ["1", "2"])
+
+    assert job.status == Job.DONE
+    assert _rows()["1"][0] == Closure.SENT and "Stand unklar" in _rows()["1"][1]
+    assert _rows()["2"][0] == Closure.CLOSED
+    page = _page(client)
+    assert "1 unklar, in DefectDojo nachsehen" in page and "Stand unklar" in page
+
+
+def test_an_unclear_one_is_not_sent_again_for_the_same_report(job_db, client, dojo):
+    """From a tab that still shows it. DefectDojo says it is active."""
+    product, report = _setup(dojo)
+    _check(_env(product, "dev"), rpm=NEW)
+    Closure.objects.create(product=product, finding_id="1", status=Closure.SENT)
+    _close(client, report, ["1"])
+
+    assert not _posts(dojo)
+    row = Closure.objects.latest("pk")
+    assert row.status == Closure.SKIPPED and "schon abgeschickt" in row.message
+
+
+def test_an_unexpected_error_before_sending_concerns_one_finding(job_db, client, dojo, capsys,
+                                                                  monkeypatch):
+    product, report = _setup(dojo, [["dev"]] * 2)
+    _check(_env(product, "dev"), rpm=NEW)
+    real, calls = services.lock_reason, []
+
+    def broken_once(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("kaputt")
+        return real(*args)
+
+    monkeypatch.setattr(services, "lock_reason", broken_once)
+    job = _close(client, report, ["1", "2"])
+
+    assert job.status == Job.DONE and dojo.notes == {2: [COMMENT]}
+    assert _rows()["1"] == (Closure.FAILED, "Nicht abgeschickt. " + jobs.UNEXPECTED)
+    assert "RuntimeError" in capsys.readouterr().err
+
+
+def test_an_unexpected_error_while_sending_is_unclear(job_db, client, dojo, capsys, monkeypatch):
+    product, report = _setup(dojo, [["dev"]])
+    from libscanner.ui.dojo import DojoClient
+
+    def broken(self, *args):
+        raise RuntimeError("kaputt")
+
+    monkeypatch.setattr(DojoClient, "close", broken)
+    _close(client, report, ["1"], "False Positive")
+
+    assert _rows()["1"][0] == Closure.SENT and "in DefectDojo nachsehen" in _page(client)
+    assert "RuntimeError" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("where", ["first reading", "second reading", "close", "reading back"])
+def test_a_refused_token_stops_and_counts_the_rest(job_db, client, dojo, where):
+    product, report = _setup(dojo, [["dev"]] * 4)
+    _check(_env(product, "dev"), rpm=NEW)
+    calls = []
+
+    def before(kind, finding_id):
+        calls.append((kind, finding_id))
+        n = calls.count((kind, finding_id))
+        refused = finding_id == 2 and (kind, n) == {
+            "first reading": ("finding", 1), "second reading": ("finding", 2),
+            "close": ("close", 1), "reading back": ("finding", 3)}[where]
+        # this one request only: that the next would fail too must not be what stops
+        dojo.status = {kind: 401} if refused else {}
+
+    dojo.before = before
+    job = _close(client, report, ["1", "2", "3", "4"])
+
+    statuses = {i: s for i, (s, _) in _rows().items()}
+    assert statuses == {
+        "first reading": {},
+        "second reading": {"1": Closure.CLOSED},
+        "close": {"1": Closure.CLOSED, "2": Closure.FAILED},
+        "reading back": {"1": Closure.CLOSED, "2": Closure.SENT}}[where]
+    assert job.status == Job.FAILED and "HTTP 401" in job.message
+    assert "%d Findings wurden nicht versucht." % (4 - len(statuses)) in job.message
+    assert job.message in _page(client)
+
+
+def test_a_missing_token_sends_nothing(job_db, client, dojo, monkeypatch):
+    product, report = _setup(dojo)
+    monkeypatch.delenv("DEFECTDOJO_TOKEN")
+    job = _close(client, report, ["1"], "False Positive")
+
+    assert job.status == Job.FAILED and "DEFECTDOJO_TOKEN ist nicht gesetzt" in job.message
+    assert not Closure.objects.exists() and job.message in _page(client)
+
+
+def test_the_comment_arrives_unchanged(job_db, client, dojo):
+    product, report = _setup(dojo)
+    text = 'Größe „ok“, "quotes" & <b>\'x\'</b>\r\n\r\n  zweite Zeile \U0001f600\r\nEnde'
+    _close(client, report, ["1"], "Out of Scope", "\r\n  " + text + " \r\n")
+
+    assert dojo.notes == {1: [text.replace("\r\n", "\n")]}
+    assert Closure.objects.get().comment == text.replace("\r\n", "\n")
+
+
+def test_progress_names_the_finding(job_db, client, dojo, monkeypatch):
+    product, report = _setup(dojo, [["dev"], ["dev"]])
+    seen = []
+    monkeypatch.setattr(jobs, "report_progress", lambda job, text: seen.append(text))
+    _close(client, report, ["1", "2"], "False Positive")
+
+    assert seen[-2:] == ["Finding 1 von 2", "Finding 2 von 2"]
+
+
+# --- what is submitted ---------------------------------------------------------------
+
+@pytest.mark.parametrize("change,text", [
+    ({"kommentar": ""}, "Schreib einen Kommentar."),
+    ({"kommentar": " \r\n\t "}, "Schreib einen Kommentar."),
+    ({"grund": "Egal"}, "Wähle einen Grund."),
+    ({"grund": "behoben"}, "Wähle einen Grund."),
+    ({"grund": ""}, "Wähle einen Grund."),
+    ({"finding": []}, "Hak mindestens ein Finding an."),
+    ({"finding": ["99"]}, "steht nicht in diesem Bericht"),
+    ({"finding": ["1", "99", "2"]}, "steht nicht in diesem Bericht")])
+def test_a_faulty_form_starts_nothing(job_db, client, dojo, change, text):
+    product, report = _setup(dojo, [["dev"], ["dev"]])
+    response = _post(client, report, ["1"], **change)
+
+    assert response.status_code == 200 and text in _text(response)
+    assert not Job.objects.exists() and not dojo.requests
+
+
+def test_an_error_keeps_ticks_reason_and_comment(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev"], ["dev"], ["dev"]])
+    _report(product, [_finding(9)])  # a newer one, which is not the one shown
+    comment = "</textarea><b>Mein Text</b>"
+    response = _post(client, report, ["1", "3", "99"], "Out of Scope", comment)
+    page = response.content.decode()
+
+    boxes = _boxes(page)
+    assert {i for i, box in boxes.items() if " checked" in box} == {"1", "3"}
+    assert set(boxes) == {"1", "2", "3"}
+    assert re.findall(r'name="grund" value="([^"]*)"[^>]* checked', page) == ["Out of Scope"]
+    assert "&lt;/textarea&gt;&lt;b&gt;Mein Text&lt;/b&gt;</textarea>" in page
+
+
+def test_a_comment_with_the_token_is_refused_and_not_repeated(job_db, client, dojo):
+    product, report = _setup(dojo)
+    response = _post(client, report, ["1"], "False Positive", "siehe %s." % TOKEN)
+
+    assert "DEFECTDOJO_TOKEN" in _text(response) and TOKEN not in _text(response)
+    assert not Job.objects.exists()
+
+
+def test_a_report_of_another_product_is_refused(job_db, client, dojo):
+    other = make_product(url=dojo.url, dojo_id=2, name="zweite", chosen=False)
+    foreign = _report(other, [_finding(1)])
+    product, report = _setup(dojo)
+    for wanted in (foreign.pk, 999, "x", ""):
+        response = _post(client, report, ["1"], "False Positive", bericht=wanted)
+        assert response.status_code == 200
+        assert "Diesen Bericht gibt es für das gewählte Produkt nicht." in _text(response)
+    assert not Job.objects.exists() and not dojo.requests
+
+
+def test_a_form_of_another_product_is_refused(job_db, client, dojo):
+    old = make_product(url=dojo.url, dojo_id=2, name="zweite")
+    report = _report(old, [_finding(1)])
+    _setup(dojo)
+    response = _post(client, report, ["1"], "False Positive", query="?bericht=%d" % report.pk)
+
+    assert "Produkt wurde inzwischen gewechselt" in _text(response)
+    assert " checked" not in "".join(_boxes(response.content.decode()).values())
+    assert not Job.objects.exists()
+
+
+def test_a_finding_sent_twice_in_one_form_is_closed_once(job_db, client, dojo):
+    product, report = _setup(dojo)
+    _close(client, report, ["1", "1"], "False Positive")
+
+    assert dojo.notes == {1: [COMMENT]} and Closure.objects.count() == 1
+
+
+def test_the_service_refuses_what_is_not_in_the_report(job_db, dojo):
+    product, report = _setup(dojo)
+    job = Job.objects.create(product=product, kind="schliessen", status=Job.DONE)
+    for ids, reason, comment in ((["1", "99"], "Behoben", "x"), (["1"], "Egal", "x"),
+                                 (["1"], "Behoben", " "), (["1"], "Behoben", TOKEN)):
+        with pytest.raises(ValueError) as error:
+            services.close_findings(job, report, ids, reason, comment)
+        assert TOKEN not in str(error.value)
+    assert not dojo.requests and not Closure.objects.exists()
+
+
+def test_closing_needs_a_csrf_token(db):
+    assert Client(enforce_csrf_checks=True).post(CLOSE).status_code == 403
+
+
+def test_closing_is_not_a_get(db, client):
+    assert client.get(CLOSE).status_code == 405
+
+
+def test_double_submit_closes_once(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev"], ["dev"]])
+    _check(_env(product, "dev"), rpm=NEW)
+    second = []
+
+    def before(kind, finding_id):
+        if not second:  # while the first job is running
+            second.append(None)
+            second[0] = Client().post(CLOSE, {
+                "product": product.pk, "bericht": report.pk, "finding": ["1", "2"],
+                "grund": "Behoben", "kommentar": COMMENT})
+            connection.close()
+
+    dojo.before = before
+    _close(client, report, ["1", "2"])
+    assert "Es läuft schon ein Vorgang." in _text(second[0])
+    assert "Mein" not in _text(second[0]) and COMMENT in _text(second[0])
+
+    dojo.before = None
+    _close(client, report, ["1", "2"])
+    assert dojo.notes == {1: [COMMENT], 2: [COMMENT]}
+    assert [c.status for c in Closure.objects.order_by("pk")] == (
+        [Closure.CLOSED] * 2 + [Closure.SKIPPED] * 2)
+
+
+def test_a_running_job_refuses_and_keeps_the_input(busy, client, dojo):
+    product, report = _setup(dojo)
+    response = client.post(CLOSE, {"product": product.pk, "bericht": report.pk,
+                                   "finding": ["1"], "grund": "False Positive",
+                                   "kommentar": "Mein Text"})
+    page = response.content.decode()
+
+    assert "Es läuft schon ein Vorgang." in page and "Mein Text</textarea>" in page
+    assert " checked" in _boxes(page)["1"]
+    assert not Closure.objects.exists() and not dojo.requests
+
+
+# --- the page ----------------------------------------------------------------------------
+
+def test_the_bar_works_without_javascript(db, client, dojo):
+    product, report = _setup(dojo)
+    page = client.get("/findings/?urteil=nicht_im_image").content.decode()
+
+    form = re.search(r'<form[^>]*id="close-form".*?</form>', page, re.S).group(0)
+    head = form[:form.index(">")]
+    assert 'method="post"' in head
+    assert 'action="/findings/schliessen/?bericht=%d&amp;urteil=nicht_im_image"' % report.pk in head
+    assert set(_boxes(form)) == {"1"}
+    for name, value in (("product", product.pk), ("bericht", report.pk)):
+        assert 'name="%s" value="%d"' % (name, value) in form
+    assert "csrfmiddlewaretoken" in form
+    bar = re.search(r'<div[^>]*id="close"[^>]*>', form).group(0)
+    assert "hidden" not in bar
+    button = re.search(r'<button[^>]*id="close-go"[^>]*>', form).group(0)
+    assert "disabled" not in button and 'type="submit"' in button
+    # a package cannot be ticked without the script, and is never submitted
+    package = re.search(r"<input[^>]*data-package[^>]*>", form).group(0)
+    assert "name=" not in package and " disabled" in package
+    assert re.findall(r'name="grund" value="([^"]*)"', form) == [
+        "Behoben", "False Positive", "Out of Scope"]
+    assert HINT in form and STAYS in form
+
+
+def test_after_closing_the_same_view_comes_back(job_db, client, dojo):
+    product, report = _setup(dojo)
+    response = _post(client, report, ["1"], "False Positive",
+                     query="?bericht=%d&urteil=nicht_im_image" % report.pk)
+
+    assert response["Location"] == "/findings/?bericht=%d&urteil=nicht_im_image" % report.pk
+
+
+def test_the_summary_names_all_results_until_the_next_report(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev"], ["dev", "neu"], ["dev", "neu"]])
+    _check(_env(product, "dev"), rpm=NEW)
+    _close(client, report, ["1", "2", "3"])
+
+    page = _page(client)
+    for text in ("1 geschlossen", "2 übersprungen", "Tag neu ist nicht eingeordnet",
+                 "CVE-BEISPIEL-2 (python313)"):
+        assert text in page
+    assert "fehlgeschlagen" not in page and "unklar," not in page
+    # neither a check nor a run nor a report that did not come into being hides it
+    for kind in ("pruefung", "lauf", "bericht"):
+        Job.objects.create(product=product, kind=kind, status=Job.FAILED)
+    assert "2 übersprungen" in _page(client)
+    _report(product, [_finding(2)])
+    assert "2 übersprungen" not in _page(client)
+
+
+def test_the_summary_is_the_one_of_the_last_closing(job_db, client, dojo):
+    product, report = _setup(dojo, [["dev"], ["dev"]])
+    _check(_env(product, "dev"), rpm=OLD)
+    _close(client, report, ["1", "2"])
+    assert "2 übersprungen" in _page(client)
+    _close(client, report, ["1"], "False Positive")
+
+    page = _page(client)
+    assert "1 geschlossen" in page and "übersprungen" not in page
+
+
+def test_a_closing_that_was_cut_off_shows_what_is_known(db, client):
+    product = make_product()
+    _report(product, [_finding(1), _finding(2)])
+    job = Job.objects.create(product=product, kind="schliessen", status=Job.ABORTED,
+                             progress="Finding 1 von 2", message="Die Oberfläche <wurde> beendet.")
+    Closure.objects.create(product=product, job=job, finding_id="1", vuln_id="CVE-<b>",
+                           package="<i>p", status=Closure.SENT)
+    page = client.get("/findings/").content.decode()
+
+    assert "1 unklar, in DefectDojo nachsehen" in page and "Finding 1 von 2" in page
+    assert "Die Oberfläche &lt;wurde&gt; beendet." in page
+    assert "CVE-&lt;b&gt;" in page and "&lt;i&gt;p" in page
+
+
+def test_the_token_is_nowhere(job_db, client, dojo, cluster, capsys, caplog):
+    product, report = _setup(dojo, [["dev"]] * 3)
+    dojo.findings[3]["tags"] = ["dev", TOKEN]
+    _check(_env(product, "dev"), rpm=NEW, age=61)
+    cluster.pods = [FakePod("web-1")]
+    dojo.error_body = '{"detail": "%s"}' % TOKEN
+
+    def before(kind, finding_id):
+        dojo.status = {"close": 400} if finding_id == 2 else {}
+
+    dojo.before = before
+    answers = [_post(client, report, ["1", "2", "3"]),
+               _post(client, report, ["1"], comment=TOKEN)]
+    cluster.get_error = "Forbidden: %s" % TOKEN
+    EnvCheck.objects.update(created=timezone.now() - timedelta(minutes=61))
+    answers.append(_post(client, report, ["2"]))
+    job = Job.objects.latest("pk")
+    answers += [client.get(p) for p in ("/findings/", "/laeufe/", "/verlauf/",
+                                        "/vorgang/%d.json" % job.pk)]
+
+    assert [c.status for c in Closure.objects.order_by("pk")] == [
+        Closure.CLOSED, Closure.FAILED, Closure.SKIPPED, Closure.SKIPPED]
+    needle = TOKEN.encode()
+    for answer in answers:
+        assert needle not in answer.content and TOKEN not in str(answer.headers)
+    name = Path(connection.settings_dict["NAME"])
+    files = list(name.parent.glob(name.name + "*"))
+    assert files and any(b"python313" in f.read_bytes() for f in files)
+    assert not any(needle in f.read_bytes() for f in files)
+    out = capsys.readouterr()
+    assert TOKEN not in out.out + out.err + caplog.text

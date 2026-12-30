@@ -52,6 +52,8 @@ class FakeDojo:
       answer (status line included); then the connection is closed.
     * ``trickle``: set of kinds whose body is sent one byte every 0.1 s. A
       close request takes effect first.
+    * ``before``: called as ``before(kind, finding id or None)`` in the thread
+      of the request, before anything above is looked at; may change it all.
     """
 
     def __init__(self, products=((1, "app"),), findings=(), token="test-token",
@@ -75,6 +77,7 @@ class FakeDojo:
         self.close_ignored = False
         self.flags_ignored = False
         self.next_base = None
+        self.before = None
         self.url = ""
         self._released = threading.Event()
         self._server = None
@@ -154,6 +157,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.kind = kind
         if kind is None or not url.path.startswith(fake.prefix):
             return self._send(404, {"detail": "Not found."})
+        if fake.before:
+            fake.before(kind, finding_id)
         if kind in fake.wire:
             self.close_connection = True
             return self.wfile.write(fake.wire[kind])
