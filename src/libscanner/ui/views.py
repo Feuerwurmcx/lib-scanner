@@ -115,7 +115,20 @@ def _runs_page(request, run_form=None, report_form=None, error=""):
             report_form=report_form,
             # a page is reloaded when a job ends; what went wrong must be on it
             last_job=product.jobs.filter(kind__in=("lauf", "bericht")).order_by("-pk").first())
+        _explain_last_report(product, context)
     return render(request, "ui/laeufe.html", context)
+
+
+def _explain_last_report(product, context):
+    """A failed job "bericht" may have stored its report: then only the check is missing."""
+    job = context["last_job"]
+    if (job and job.kind == "bericht" and job.status in (Job.FAILED, Job.ABORTED)
+            and services.has_report(job)):
+        states = [services.environment_state(e) for e in product.environments.all()]
+        unfinished = services.unfinished_check(product, states)
+        context["report_stored"] = True
+        if not unfinished:  # checked since: nothing left to say
+            context["last_job"] = None
 
 
 @require_safe
@@ -161,10 +174,9 @@ def _placeholder(request, title):
 
 # --- findings ---------------------------------------------------------------------
 
-def _chosen_report(request, product):
+def _chosen_report(wanted, product):
     """``(the report to show or None, all reports)``; 404 for one of another product."""
     reports = Report.objects.filter(run__product=product).order_by("-pk")
-    wanted = request.GET.get("bericht")
     if wanted is None:
         report = reports.select_related("run__product").first()
     elif wanted.isascii() and wanted.isdigit() and len(wanted) < 19:
@@ -190,13 +202,16 @@ def _shown_rows(data, verdict):
     rows = [r for r in data.rows if r.verdict == verdict]
     for row in rows:
         row.severities = _severities(row.findings)
+        locked = sum(1 for f in row.findings if f.lock)
+        row.locked = ("" if not locked else "gesperrt" if locked == len(row.findings)
+                      else "%d von %d gesperrt" % (locked, len(row.findings)))
         row.cells = [(state.tag, row.results.get(state.tag)) for state in data.environments]
         for finding in row.findings:
             finding.severity_class = finding.severity if finding.severity in SEVERITIES else ""
     return rows
 
 
-def _findings_page(request, error=""):
+def _findings_page(request, error="", switched=False):
     """Asks neither DefectDojo nor the cluster."""
     product = Config.load().product
     context = {"product": product, "error": error,
@@ -204,13 +219,16 @@ def _findings_page(request, error=""):
                "poll": request.method != "POST"}
     if not product:
         return render(request, "ui/findings.html", context)
-    report, reports = _chosen_report(request, product)
-    context.update(
-        report=report, reports=reports,
-        last_check=product.jobs.filter(kind="pruefung").order_by("-pk").first())
+    # after a change of product the address still names a report of the old one
+    query = request.GET.copy()
+    if switched:
+        query.pop("bericht", None)
+    report, reports = _chosen_report(query.get("bericht"), product)
+    context.update(report=report, reports=reports, query=query.urlencode())
     if not report:
-        context["environments"] = [services.environment_state(e) for e in
-                                   product.environments.order_by("pk")]
+        states = [services.environment_state(e) for e in product.environments.order_by("pk")]
+        context.update(environments=states,
+                       unfinished=services.unfinished_check(product, states))
         return render(request, "ui/findings.html", context)
 
     data = services.findings_of(report)
@@ -222,6 +240,7 @@ def _findings_page(request, error=""):
     rows = _shown_rows(data, verdict)
     context.update(
         environments=data.environments, left_out=data.left_out, rows=rows,
+        unfinished=services.unfinished_check(product, data.environments),
         total=sum(counts.values()), verdict=verdict,
         tabs=[(v, _VERDICT_NAMES[v], counts[v]) for v in order],
         hint=_VERDICT_HINTS[verdict], head=report.data["kopf"], gaps=_CHECK_GAPS,
@@ -239,7 +258,7 @@ def findings(request):
 def check_now(request):
     product = _current_product(request)
     if not product:
-        return _findings_page(request, error=_SWITCHED_CHECK)
+        return _findings_page(request, error=_SWITCHED_CHECK, switched=True)
     try:
         services.start_check(product)
     except jobs.Busy:

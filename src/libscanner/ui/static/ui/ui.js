@@ -75,6 +75,11 @@ if (bar) {
       if (n) packages += 1;
     }
     bar.hidden = !ticked.length;
+    // a text about one package must never be sent for another
+    if (!ticked.length) {
+      chosen = "";
+      typed = false;
+    }
 
     const locks = ticked.filter((box) => box.dataset.lock);
     list.replaceChildren(...locks.map((box) => {
@@ -124,5 +129,18 @@ if (bar) {
   });
   comment.addEventListener("input", () => {
     typed = comment.value.trim() !== "";
+  });
+
+  // Ask before ticks or an own comment are lost: a tab, another report, a new
+  // check. Not when the form that holds the bar is sent.
+  let sending = false;
+  document.addEventListener("submit", (event) => {
+    if (event.target.contains(bar)) sending = true;
+  });
+  window.addEventListener("beforeunload", (event) => {
+    if (!sending && (typed || boxes.some((box) => box.checked))) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
   });
 }

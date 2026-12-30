@@ -260,13 +260,16 @@ def _read_environment(reader: ClusterReader, targets: Sequence[Target],
 
 
 def _store_check(environment_id: int, signature: str, sets: Optional[list],
-                 error: str) -> None:
-    """The new check replaces the older ones of the environment."""
+                 error: str, read_from: datetime) -> None:
+    """The new check replaces the older ones of the environment; its age counts
+    from ``read_from``, not from now."""
     with transaction.atomic():
         if not Environment.objects.filter(pk=environment_id).exists():
             return  # deleted meanwhile
         check = EnvCheck.objects.create(environment_id=environment_id, signature=signature,
                                         sets=sets, error=error)
+        # auto_now_add would take the time of storing
+        EnvCheck.objects.filter(pk=check.pk).update(created=read_from)
         EnvCheck.objects.filter(environment_id=environment_id).exclude(pk=check.pk).delete()
 
 
@@ -276,6 +279,8 @@ def check_environments(job: Job, environments: Sequence[Environment]) -> None:
     An environment that cannot be read gets a check with the reason.
     """
     reader = clients.cluster_reader()  # one for all: the same image is read once
+    # before any pod is listed: a later environment may reuse what was read for an earlier one
+    read_from = timezone.now()
     for number, one in enumerate(environments, 1):
         jobs.report_progress(job, "Prüfe Umgebung %d von %d: %s"
                              % (number, len(environments), one.tag))
@@ -289,21 +294,25 @@ def check_environments(job: Job, environments: Sequence[Environment]) -> None:
             ignored = environment.ignored_containers
         signature = environment_signature(targets, ignored)
         sets, error = _read_environment(reader, targets, ignored)
-        _store_check(environment.pk, signature, sets, error)
+        _store_check(environment.pk, signature, sets, error, read_from)
 
 
 def _check_after_report(job: Job) -> None:
     """The report exists by now; nothing here may take that back."""
-    environments = list(job.product.environments.all())
-    if not environments:
-        return
+    environments = []  # type: List[Environment]
     try:
-        check_environments(job, environments)
+        environments = list(job.product.environments.all())
+        if environments:
+            check_environments(job, environments)
     except Exception:
         jobs.print_traceback()
         # an older check must not pass for the one that failed
         for environment in environments:
-            _store_check(environment.pk, environment.signature(), None, jobs.UNEXPECTED)
+            try:
+                _store_check(environment.pk, environment.signature(), None, jobs.UNEXPECTED,
+                             timezone.now())
+            except Exception:  # unfinished_check still tells the pages
+                jobs.print_traceback()
 
 
 def start_check(product: Product) -> Job:
@@ -356,6 +365,40 @@ def latest_sets(environment: Environment
     """``(None, None)`` without a check that counts, ``(None, time)`` if it failed."""
     state = environment_state(environment)
     return state.sets, state.checked
+
+
+def has_report(job: Job) -> bool:
+    """Did this job of kind "bericht" store its report? Only one job runs at a time."""
+    reports = Report.objects.filter(run__product=job.product_id, created__gte=job.started)
+    if job.finished:
+        reports = reports.filter(created__lte=job.finished)
+    return reports.exists()
+
+
+@dataclass
+class UnfinishedCheck:
+    job: Job  # the last one that should have checked
+    behind: List[EnvState]  # the environments without a check since it started
+
+
+def unfinished_check(product: Product,
+                     states: Sequence[EnvState]) -> Optional[UnfinishedCheck]:
+    """What the pages must say if an older check still counts; else None.
+
+    Seen from the checks themselves, so it also holds if the job could not
+    store its result or was cut off.
+    """
+    last = product.jobs.filter(kind__in=("bericht", "pruefung")).exclude(
+        status=Job.RUNNING).order_by("-pk")
+    # a report that never came into being had no check to do
+    job = next((j for j in last
+                if j.kind != "bericht" or j.status == Job.DONE or has_report(j)), None)
+    if job is None:
+        return None
+    behind = [s for s in states if s.checked is None or s.checked < job.started]
+    if job.status == Job.DONE:  # an environment added since is simply not checked yet
+        behind = [s for s in behind if s.checked]
+    return UnfinishedCheck(job, behind) if behind else None
 
 
 # --- findings ---------------------------------------------------------------------

@@ -181,6 +181,7 @@ tr.fi p+p,tr.fi div+div{margin-top:.15rem}
 .envs dl{display:grid;grid-template-columns:auto 1fr;gap:.1rem .8rem;padding-left:1.7rem}
 .envs dt{color:var(--dim)}
 .locked{color:var(--bad)}
+tr.pk .locked{font-size:.8rem;white-space:nowrap}
 .locks{max-height:7.5rem;overflow-y:auto;margin:.5rem 0 0;padding-left:1.1rem;font-size:.85rem;color:var(--bad);overflow-wrap:anywhere}
 .close .msg.bad{margin-top:.7rem}
 .close .note{margin-top:.5rem;font-size:.85rem;color:var(--dim)}

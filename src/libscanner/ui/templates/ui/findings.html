@@ -10,9 +10,12 @@
 {% else %}<h1>Findings</h1>{% endif %}
 {% include "ui/_job.html" %}
 {% if error %}<div class="card pad error" role="alert">{{ error }}</div>{% endif %}
-{% if last_check.status == "fehler" or last_check.status == "abgebrochen" %}<div class="card pad error" role="alert">
-  <strong>Die letzte Umgebungsprüfung ist nicht fertig geworden.</strong>
-  <p class="message">{{ last_check.message }}</p>
+{% if unfinished %}<div class="card pad error" role="alert">
+  <strong>{% if unfinished.job.kind == "bericht" %}Der Bericht ist da, die Umgebungsprüfung danach wurde nicht fertig.{% else %}Die letzte Umgebungsprüfung ist nicht fertig geworden.{% endif %}</strong>
+  {% if unfinished.job.message %}<p class="message">{{ unfinished.job.message }}</p>{% endif %}
+  <ul>{% for state in unfinished.behind %}
+    <li>{{ state.tag }}: {% if state.checked %}es zählt weiter die Prüfung vom {{ state.checked|date:"d.m.Y H:i" }}{% else %}noch nicht geprüft{% endif %}</li>{% endfor %}
+  </ul>
 </div>{% endif %}
 
 {% if not product %}
@@ -30,7 +33,7 @@
       </li>{% endfor %}
     </ul>
   </div>
-  <form method="post" action="{% url 'pruefen' %}{% if request.GET %}?{{ request.GET.urlencode }}{% endif %}">{% csrf_token %}
+  <form method="post" action="{% url 'pruefen' %}{% if query %}?{{ query }}{% endif %}">{% csrf_token %}
     <input type="hidden" name="product" value="{{ product.pk }}">
     <button class="btn">Umgebungen prüfen</button>
   </form>
@@ -50,7 +53,7 @@
   <a class="v-{{ key }}{% if key == verdict %} on{% endif %}"{% if key == verdict %} aria-current="true"{% endif %} href="?bericht={{ report.pk }}&amp;urteil={{ key }}"><span class="dot"></span>{{ name }} <b>{{ count }}</b></a>{% endfor %}
 </nav>
 <p class="hint">{{ hint }}</p>
-{% if left_out %}<p class="hint">{% if left_out == 1 %}1 Finding wurde{% else %}{{ left_out }} Findings wurden{% endif %} seit diesem Bericht geschlossen und {% if left_out == 1 %}ist{% else %}sind{% endif %} hier ausgeblendet, siehe <a href="{% url 'verlauf' %}">Verlauf</a>.</p>{% endif %}
+{% if left_out %}<p class="hint">{% if left_out == 1 %}1 Finding wurde{% else %}{{ left_out }} Findings wurden{% endif %} seit diesem Bericht geschlossen oder abgeschickt und {% if left_out == 1 %}ist{% else %}sind{% endif %} hier ausgeblendet, siehe <a href="{% url 'verlauf' %}">Verlauf</a>.</p>{% endif %}
 
 <div class="card scroll"><table class="findings">
   <thead><tr><th class="check"><span class="sr">Anhaken</span></th><th scope="col">Paket</th><th scope="col">Schwere</th><th scope="col">Im Finding</th>{% for state in environments %}<th scope="col">{{ state.tag }}</th>{% endfor %}</tr></thead>
@@ -59,7 +62,7 @@
       <td class="check"><input type="checkbox" data-package autocomplete="off" aria-label="Alle Findings zu {% if row.title %}{{ row.title }}{% else %}{{ row.name }} {{ row.version|default_if_none:'' }}{% endif %}"></td>
       <td class="pkg"><button type="button" class="exp" disabled><svg width="10" height="12" viewBox="0 0 10 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 2l4 4-4 4"/></svg><span><strong>{% if row.title %}{{ row.title }}{% else %}{{ row.name }}{% endif %}</strong><small>{% if row.title %}ohne Paketangabe{% else %}{{ row.kind }}{% endif %} · {{ row.findings|length }} Finding{{ row.findings|length|pluralize:"s" }}</small></span></button></td>
       <td>{% for class, text in row.severities %}<span class="sev {{ class }}">{{ text }}</span>{% endfor %}</td>
-      <td class="mono">{{ row.version|default_if_none:"–" }}</td>
+      <td><span class="mono">{{ row.version|default_if_none:"–" }}</span>{% if row.locked %}<div class="locked">{{ row.locked }}</div>{% endif %}</td>
       {% for tag, result in row.cells %}<td class="env">{% if not result %}<span class="dim" title="Kein Tag für diese Umgebung" aria-hidden="true">–</span><span class="sr">Kein Tag für diese Umgebung</span>
         {% else %}{% if result.state == "weg" %}<span class="st ok">✓ weg</span>
         {% elif result.state == "neuer" %}<span class="st ok">✓ neuer <span class="mono">{{ result.versions|join:", " }}</span></span>

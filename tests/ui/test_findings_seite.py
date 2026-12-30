@@ -105,7 +105,7 @@ def test_five_verdicts_as_filter_without_what_was_closed_since(client):
     assert re.findall(r"<b>(\d+)</b>", tabs) == ["3", "0", "0", "0", "1"]
     assert "<h1>4 offene Findings</h1>" in page
     assert set(_boxes(page)) == {"3", "4", "5"}
-    assert "2 Findings wurden seit diesem Bericht geschlossen" in page
+    assert "2 Findings wurden seit diesem Bericht geschlossen oder abgeschickt" in page
 
 
 def test_a_closure_from_before_the_report_leaves_the_finding(client):
@@ -364,3 +364,19 @@ def test_package_rows(client):
     assert [f.id for f in row.findings] == ["1", "2"]
     assert row.results["dev"].state == "neuer"
     assert row.findings[0].url == DOJO_URL + "/finding/1" and not row.findings[0].lock
+
+
+@pytest.mark.parametrize("tags,text", [
+    ([["dev"], ["dev"]], ""),
+    ([["dev", "prod"], ["dev", "prod"]], "gesperrt"),
+    ([["dev"], ["dev"], ["dev", "prod"]], "1 von 3 gesperrt"),
+])
+def test_a_folded_row_names_its_locked_findings(client, tags, text):
+    """"prod" is no environment here, so the cells alone would look all clear."""
+    product = make_product()
+    _check(_env(product, "dev"), rpm={"python313": ["3.13.18-1.1"]})
+    _report(product, [_finding(n, tags=t) for n, t in enumerate(tags)])
+    row = _package_rows(_page(client))[0]
+
+    found = re.search(r'<div class="locked">([^<]*)</div>', row)
+    assert (found.group(1) if found else "") == text

@@ -1,11 +1,16 @@
 """The check of the environments: what gets stored and when it counts."""
+from datetime import timedelta
+
 import pytest
+from django.db import OperationalError
+from django.utils import timezone
 
 from conftest import TOKEN, make_product
 from fakes import FakeContainer, FakePod
 from libscanner.ui import jobs, services
-from libscanner.ui.models import EnvCheck, Environment, Job, Report
+from libscanner.ui.models import EnvCheck, Environment, Job, Report, Run
 from libscanner.ui.rules import evaluate
+from libscanner.verdict import VERDICTS
 from test_laeufe import (_findings, _report, _setup, _valid_run,  # noqa: F401
                          data_dir, kubectl)
 
@@ -238,3 +243,148 @@ def test_a_check_that_breaks_as_a_whole_keeps_the_report_too(job_db, client, kub
     assert Job.objects.get(kind="bericht").status == Job.DONE and Report.objects.count() == 1
     assert jobs.UNEXPECTED in client.get("/findings/").content.decode()
     assert "RuntimeError" in capsys.readouterr().err
+
+
+# --- a report whose check did not finish -------------------------------------------
+
+DONE_BUT = "Der Bericht ist da, die Umgebungsprüfung danach wurde nicht fertig."
+NO_REPORT = "Der letzte Bericht ist nicht entstanden."
+
+
+def _older_check(product, minutes=30):
+    environment = _env(product)
+    _check(product, environment)
+    EnvCheck.objects.update(created=timezone.now() - timedelta(minutes=minutes))
+    return environment, timezone.localtime(EnvCheck.objects.get().created)
+
+
+def _aborted(product, kind="bericht"):
+    return Job.objects.create(product=product, kind=kind, status=Job.ABORTED,
+                              message="Die Oberfläche wurde <beendet>.")
+
+
+def _a_report(product):
+    run = Run.objects.create(product=product, environment_tag="dev", status=Run.VALID)
+    data = {"kopf": {"luecken": []}, "findings": [],
+            "zusammenfassung": {v: 0 for v in VERDICTS}}
+    return Report.objects.create(run=run, tag="dev", data=data)
+
+
+def _pages(client):
+    return client.get("/laeufe/").content.decode(), client.get("/findings/").content.decode()
+
+
+@pytest.mark.django_db
+def test_an_aborted_job_with_a_stored_report_says_what_is_missing(client, cluster):
+    product = make_product()
+    cluster.pods = [FakePod("web-1")]
+    _, checked = _older_check(product)
+    _aborted(product)
+    _a_report(product)
+    runs, findings = _pages(client)
+
+    for page in (runs, findings):
+        assert DONE_BUT in page and NO_REPORT not in page
+        assert "Die Oberfläche wurde &lt;beendet&gt;." in page
+    assert "es zählt weiter die Prüfung vom %s" % checked.strftime("%d.%m.%Y %H:%M") in findings
+
+
+@pytest.mark.django_db
+def test_a_report_that_is_really_missing_is_still_called_missing(client, cluster):
+    product = make_product()
+    cluster.pods = [FakePod("web-1")]
+    _older_check(product)
+    _a_report(product)  # from before the job
+    _aborted(product)
+    runs, findings = _pages(client)
+
+    assert NO_REPORT in runs and DONE_BUT not in runs
+    assert DONE_BUT not in findings
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("kind", ["bericht", "pruefung"])
+@pytest.mark.parametrize("later", ["bericht", "pruefung"])
+def test_the_notice_goes_once_every_environment_has_a_newer_check(client, cluster, kind, later):
+    product = make_product()
+    cluster.pods = [FakePod("web-1")]
+    one, two = _env(product, "dev"), _env(product, "prod")
+    _aborted(product, kind)
+    _a_report(product)
+    notice = DONE_BUT if kind == "bericht" else "Umgebungsprüfung ist nicht fertig geworden"
+    assert notice in client.get("/findings/").content.decode()
+
+    # a later job that was cut off after the first environment
+    services.check_environments(_aborted(product, later), [one])
+    assert "prod: noch nicht geprüft" in client.get("/findings/").content.decode()
+    job = Job.objects.create(product=product, kind=later, status=Job.DONE)
+    if later == "bericht":
+        _a_report(product)
+    services.check_environments(job, [one, two])
+    for page in _pages(client):
+        assert notice not in page
+
+
+@pytest.mark.django_db
+def test_a_report_without_one_does_not_hide_a_failed_check(client, cluster):
+    product = make_product()
+    cluster.pods = [FakePod("web-1")]
+    _older_check(product)
+    _a_report(product)
+    _aborted(product, "pruefung")
+    _aborted(product)  # its report was never stored
+
+    assert "Umgebungsprüfung ist nicht fertig geworden" in client.get(
+        "/findings/").content.decode()
+
+
+def test_a_result_that_cannot_be_stored_leaves_the_job_and_is_shown(
+        job_db, client, kubectl, dojo, cluster, monkeypatch, capsys):
+    product, target = _setup(dojo)
+    _findings(dojo)
+    cluster.pods = [FakePod("web-1", labels={"app": "web"})]
+    run = _valid_run(client, target)
+    services.check_environments(Job.objects.create(product=product, kind="pruefung",
+                                                   status=Job.DONE), [target.environment])
+
+    def locked(*args):
+        raise OperationalError("database is locked")
+
+    monkeypatch.setattr(services, "_store_check", locked)
+    _report(client, run)
+
+    assert Job.objects.get(kind="bericht").status == Job.DONE and Report.objects.count() == 1
+    assert DONE_BUT in client.get("/findings/").content.decode()
+    assert "database is locked" in capsys.readouterr().err
+
+
+@pytest.mark.django_db
+def test_the_age_of_a_check_counts_from_before_the_pods_are_listed(cluster, monkeypatch):
+    product = make_product()
+    environment = _env(product)
+    cluster.pods = [FakePod("web-1")]
+    from libscanner.ui.cluster import ClusterReader
+    real = ClusterReader.read_target
+    listed = []
+
+    def slow(self, target, ignored):
+        listed.append(timezone.now())
+        return real(self, target, ignored)
+
+    monkeypatch.setattr(ClusterReader, "read_target", slow)
+    _check(product, environment)
+
+    assert environment.checks.get().created <= listed[0]
+
+
+@pytest.mark.django_db
+def test_a_check_form_with_the_report_of_the_old_product_says_so(client, cluster):
+    old = make_product(dojo_id=2, name="alt")
+    report = _a_report(old)
+    make_product()
+    response = client.post("/findings/pruefen/?bericht=%d" % report.pk, {"product": old.pk})
+
+    assert response.status_code == 200
+    page = response.content.decode()
+    assert "Produkt wurde inzwischen gewechselt" in page
+    assert "bericht=%d" % report.pk not in page

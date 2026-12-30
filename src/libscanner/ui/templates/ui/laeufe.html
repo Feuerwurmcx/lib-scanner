@@ -6,7 +6,7 @@
 {% include "ui/_job.html" %}
 {% if error %}<div class="card pad error" role="alert">{{ error }}</div>{% endif %}
 {% if last_job.status == "fehler" or last_job.status == "abgebrochen" %}<div class="card pad error" role="alert">
-  <strong>{% if last_job.kind == "bericht" %}Der letzte Bericht ist nicht entstanden.{% else %}Der letzte Lauf ist fehlgeschlagen.{% endif %}</strong>
+  <strong>{% if report_stored %}Der Bericht ist da, die Umgebungsprüfung danach wurde nicht fertig.{% elif last_job.kind == "bericht" %}Der letzte Bericht ist nicht entstanden.{% else %}Der letzte Lauf ist fehlgeschlagen.{% endif %}</strong>
   <p class="message">{{ last_job.message }}</p>
 </div>{% endif %}
 
