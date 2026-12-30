@@ -97,6 +97,36 @@ def test_finding_that_cannot_be_checked_is_unclear(kind, name, version):
     assert result.state == "unklar" and result.detail
 
 
+@pytest.mark.parametrize("kind, name, real", [
+    ("rpm", "python313.x86_64", "python313"),
+    ("rpm", "python313.aarch64", "python313"),
+    ("rpm", "python313.noarch", "python313"),
+    ("pypi", "django==4", "django"),
+    ("rpm", "rpm:python313", "python313"),
+    ("rpm", "python313\u200b", "python313"),
+    ("rpm", "python313\n", "python313"),
+    ("pypi", "django\n", "django"),
+    ("pypi", "django-", "django"),
+    ("pypi", "djang\u00f6", "django"),
+])
+def test_name_no_package_can_have_is_unclear_not_gone(kind, name, real):
+    sets = [PackageSet("web-1/app", {real: ["1.0-1"]}, {real: ["1.0"]}, {}, [])]
+    result = evaluate(kind, name, "1.0", sets)
+    assert result == EnvResult("unklar", (), "kein eindeutiger Paketname am Finding", ())
+
+
+@pytest.mark.parametrize("kind, name", [
+    ("rpm", "python313"), ("rpm", "libstdc++6"), ("rpm", "libopenssl3"),
+    ("rpm", "perl-base"), ("pypi", "typing_extensions"),
+    ("pypi", "backports.tarfile"), ("pypi", "q"),
+])
+def test_ordinary_names_are_checked(kind, name):
+    key = "typing-extensions" if name == "typing_extensions" else name
+    key = "backports-tarfile" if name == "backports.tarfile" else key
+    sets = [PackageSet("web-1/app", {key: ["1.0"]}, {key: ["1.0"]}, {}, [])]
+    assert evaluate(kind, name, "1.0", sets).state == "noch_da"
+
+
 def test_finding_name_is_normalised():
     sets = [PackageSet("web-1/app", {}, {"typing-extensions": ["4.0"]}, {}, [])]
     assert evaluate("pypi", "Typing_Extensions", "4.0", sets).state == "noch_da"

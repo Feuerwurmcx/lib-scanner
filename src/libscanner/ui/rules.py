@@ -11,7 +11,14 @@ from libscanner.ui.cluster import PackageSet
 from libscanner.ui.versions import compare_installed
 from libscanner.verdict import normalize_name
 
-_KINDS = ("rpm", "pypi")
+# what a package of each checkable kind can be called; a name outside of that
+# would be "not installed" everywhere without ever having been looked for
+_NAME_RES = {
+    "rpm": re.compile(r"[A-Za-z0-9._+-]+"),
+    "pypi": re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?"),
+}
+# an rpm name with the architecture attached is not the name in the database
+_RPM_ARCHES = (".x86_64", ".aarch64", ".noarch")
 _MAX_CONTAINERS = 3
 _NOT_CHECKED = "noch nicht geprüft"
 
@@ -61,9 +68,10 @@ def evaluate(kind: Optional[str], name: Optional[str], version: Optional[str],
     One container with the reported or an older version decides ("noch_da"),
     then anything that cannot be checked ("unklar"), then "neuer", then "weg".
     """
-    if kind not in _KINDS:
+    if kind not in _NAME_RES:
         return _unclear("Paketart %s ist nicht prüfbar" % (kind or "unbekannt"))
-    if not name or "/" in name or any(c.isspace() for c in name):
+    if (not name or not _NAME_RES[kind].fullmatch(name)
+            or (kind == "rpm" and name.endswith(_RPM_ARCHES))):
         return _unclear("kein eindeutiger Paketname am Finding")
     if not version:
         return _unclear("keine Version am Finding")
