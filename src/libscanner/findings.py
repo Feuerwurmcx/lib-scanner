@@ -98,7 +98,7 @@ def _vuln_id(raw: Dict[str, Any]) -> str:
     return ""
 
 
-def _to_finding(raw: Any) -> Finding:
+def to_finding(raw: Any) -> Finding:
     if not isinstance(raw, dict):
         raise ValueError("finding is not an object: %r" % (raw,))
     if raw.get("id") is None or not raw.get("title"):
@@ -135,7 +135,7 @@ def load_findings_file(path: str) -> List[Finding]:
     except ValueError as exc:
         raise ValueError("%s: invalid JSON (%s)" % (path, exc))
     try:
-        return [_to_finding(raw) for raw in _items(data)]
+        return [to_finding(raw) for raw in _items(data)]
     except ValueError as exc:
         raise ValueError("%s: %s" % (path, exc))
 
@@ -185,7 +185,7 @@ def fetch_findings(
             raise ValueError("response from %s is not valid JSON" % url)
         if not isinstance(data, dict):
             raise ValueError("response from %s has an unexpected shape" % url)
-        findings.extend(_to_finding(raw) for raw in _items(data))
+        findings.extend(to_finding(raw) for raw in _items(data))
         nxt = data.get("next") or ""
         if nxt and not isinstance(nxt, str):
             raise ValueError("'next' is not a string")
