@@ -37,15 +37,17 @@
 <h2 class="section">Umgebungen</h2>
 <p class="lead">Trag alle Namespaces ein, deren Images in dieses DefectDojo-Produkt gescannt werden. Einen fehlenden kann das Werkzeug nicht erkennen.</p>
 {% if context_error %}<p class="warn">Die Kontexte von kubectl ließen sich nicht lesen, tipp den Namen ein. {{ context_error }}</p>{% endif %}
-{% for environment, form, targets in environments %}
+{% for environment, form, targets, signature in environments %}
 <section class="card pad">
   <h2>{{ environment.tag }}</h2>
   <form method="post" action="{% url 'umgebung' environment.pk %}">{% csrf_token %}
     <input type="hidden" name="product" value="{{ product.pk }}">
+    <input type="hidden" name="signature" value="{{ signature }}">
     {% include "ui/_umgebung.html" %}
     <button class="btn">Speichern</button>
   </form>
   <form method="post" action="{% url 'umgebung_loeschen' environment.pk %}">{% csrf_token %}
+    <input type="hidden" name="signature" value="{{ signature }}">
     <button class="link">Umgebung {{ environment.tag }} löschen</button>
   </form>
 </section>

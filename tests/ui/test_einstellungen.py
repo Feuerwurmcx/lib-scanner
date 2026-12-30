@@ -311,6 +311,7 @@ def test_create_change_and_delete_an_environment_with_two_targets(client, db, cl
     prefix = "env%d" % environment.pk
     data = _env_data(product, [("zwei", "drei", ""), ("zwei", "zwei", "")], prefix=prefix,
                      ignored="", delete=(1,))
+    data["signature"] = before
     data[prefix + "-tag"] = "anders"  # the tag of an environment cannot be changed
     response = client.post(PAGE + "umgebung/%d/" % environment.pk, data)
     assert response.status_code == 302
@@ -319,7 +320,8 @@ def test_create_change_and_delete_an_environment_with_two_targets(client, db, cl
     assert _targets(environment) == [("zwei", "drei", "")]
     assert environment.signature() != before
 
-    response = client.post(PAGE + "umgebung/%d/loeschen/" % environment.pk)
+    response = client.post(PAGE + "umgebung/%d/loeschen/" % environment.pk,
+                           {"signature": environment.signature()})
     assert response.status_code == 302
     assert not Environment.objects.exists() and not ClusterTarget.objects.exists()
 
@@ -440,7 +442,8 @@ def test_the_signature_ignores_the_order(db):
 def test_checks_go_with_their_environment(client, db):
     environment = _make_env(make_product())
     EnvCheck.objects.create(environment=environment, signature="x", sets=None, error="nein")
-    client.post(PAGE + "umgebung/%d/loeschen/" % environment.pk)
+    client.post(PAGE + "umgebung/%d/loeschen/" % environment.pk,
+                {"signature": environment.signature()})
     assert not EnvCheck.objects.exists()
 
 
@@ -697,3 +700,97 @@ def test_never_loaded_and_no_tags_are_told_apart(client, job_db, dojo):
     assert "Die aktiven Findings haben keine Tags" in page and "noch nicht geladen" not in page
     product.refresh_from_db()
     assert product.tags_loaded is not None
+
+
+# --- two tabs ----------------------------------------------------------------------
+
+CHANGED = ("Die Umgebung wurde inzwischen geändert. Lade die Seite neu und trag deine "
+           "Änderung noch einmal ein.")
+
+
+def _two_tabs(client):
+    """An environment and the edit form as two tabs loaded it before any change."""
+    environment = _make_env(make_product(), namespace="one")
+    action, data, row = _rendered_form(client, environment)
+    assert data["signature"] == environment.signature()
+    first, second = dict(data), dict(data)
+    first.update({row + "1-context": "kontext", row + "1-namespace": "two"})
+    prefix = "env%d" % environment.pk
+    second[prefix + "-ignored"] = "proxy"
+    return environment, action, first, second
+
+
+def _refused(client, environment, action, data):
+    """Post, expect the refusal and return the form of the answer."""
+    response = client.post(action, data)
+    assert response.status_code == 200
+    page = response.content.decode()
+    assert CHANGED in page
+    return page, _Form(page, action).data
+
+
+def test_a_stale_tab_does_not_undo_a_change(client, db):
+    environment, action, first, second = _two_tabs(client)
+    assert client.post(action, first).status_code == 302
+    page, again = _refused(client, environment, action, second)
+    assert again["env%d-ignored" % environment.pk] == "proxy"  # what was entered
+    assert again["signature"] == second["signature"]  # not a fresh one
+    assert _Form(page, action + "loeschen/").data["signature"] == second["signature"]
+    _refused(client, environment, action, again)  # a second click changes nothing either
+    _refused(client, environment, action + "loeschen/", again)
+    environment.refresh_from_db()
+    assert environment.ignored_containers == ["istio-proxy"]
+    assert _targets(environment) == [("kontext", "one", ""), ("kontext", "two", "")]
+
+
+@pytest.mark.parametrize("signature", [None, "", "x", "ä" * 64])
+def test_a_missing_or_malformed_signature_counts_as_stale(client, db, signature):
+    environment, action, first, _ = _two_tabs(client)
+    del first["signature"]
+    if signature is not None:
+        first["signature"] = signature
+    _, again = _refused(client, environment, action, first)
+    assert again["signature"] == (signature or "")
+    _refused(client, environment, action + "loeschen/", first)
+    assert _targets(environment) == [("kontext", "one", "")]
+
+
+def test_the_same_change_twice_is_no_conflict(client, db):
+    environment, action, first, _ = _two_tabs(client)
+    for _ in range(2):
+        assert client.post(action, first).status_code == 302
+    assert _targets(environment) == [("kontext", "one", ""), ("kontext", "two", "")]
+
+
+def test_a_stale_form_with_an_input_error_keeps_its_signature(client, db):
+    environment, action, first, second = _two_tabs(client)
+    client.post(action, first)
+    second["env%d-ignored" % environment.pk] = "-x"
+    response = client.post(action, second)
+    assert _Form(response.content.decode(), action).data["signature"] == second["signature"]
+
+
+def test_a_stale_tab_cannot_delete(client, db):
+    environment, action, first, second = _two_tabs(client)
+    client.post(action, first)
+    page, _ = _refused(client, environment, action + "loeschen/", second)
+    delete = _Form(page, action + "loeschen/").data
+    assert delete["signature"] == second["signature"]
+    _refused(client, environment, action + "loeschen/", delete)
+    assert Environment.objects.count() == 1
+    fresh = _Form(_page(client), action + "loeschen/").data
+    assert client.post(action + "loeschen/", fresh).status_code == 302
+    assert not Environment.objects.exists()
+
+
+def test_a_tag_created_from_another_tab_is_not_overwritten(client, db):
+    make_product()
+    action = PAGE + "umgebung/"
+    data = _Form(_page(client), action).data
+    for namespace, status in (("one", 302), ("two", 200)):
+        data.update({"neu-tag": "dev", "neu-ziel-0-context": "kontext",
+                     "neu-ziel-0-namespace": namespace})
+        response = client.post(action, data)
+        assert response.status_code == status
+    assert "gibt es schon" in response.content.decode()
+    assert _targets(Environment.objects.get()) == [("kontext", "one", "")]

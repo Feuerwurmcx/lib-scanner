@@ -42,6 +42,14 @@ class Config(models.Model):
         return cls.objects.get_or_create(pk=1)[0]
 
 
+def environment_signature(targets, ignored) -> str:
+    """Of targets (anything with context, namespace, selector) and ignored containers;
+    their order does not count."""
+    rows = sorted([t.context, t.namespace, t.selector] for t in targets)
+    text = json.dumps([rows, sorted(set(ignored))])
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 class Environment(models.Model):
     product = models.ForeignKey(Product, models.CASCADE, related_name="environments")
     tag = models.TextField()
@@ -54,9 +62,7 @@ class Environment(models.Model):
 
     def signature(self) -> str:
         """Changes whenever a check of this environment would read something else."""
-        targets = sorted([t.context, t.namespace, t.selector] for t in self.targets.all())
-        text = json.dumps([targets, sorted(set(self.ignored_containers))])
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+        return environment_signature(self.targets.all(), self.ignored_containers)
 
 
 class ClusterTarget(models.Model):

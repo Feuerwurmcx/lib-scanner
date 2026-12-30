@@ -59,11 +59,21 @@ def _create(product, kind: str) -> Job:
             with transaction.atomic():
                 return Job.objects.create(product=product, kind=kind)
         except IntegrityError:
-            if attempt == 1 and not any(t.is_alive() for t in _threads):
-                # its thread is gone, so its end could not be saved
-                Job.objects.filter(status=Job.RUNNING).update(
-                    status=Job.FAILED, message=_NOT_SAVED, finished=timezone.now())
+            if attempt == 1:
+                if not any(t.is_alive() for t in _threads):
+                    _fail_stuck_jobs()
+            elif not Job.objects.filter(status=Job.RUNNING).exists():
+                raise  # something else is wrong with the row
     raise Busy()
+
+
+def _fail_stuck_jobs() -> None:
+    """A running job without a thread: its end could not be saved."""
+    with transaction.atomic():
+        stuck = list(Job.objects.filter(status=Job.RUNNING).values_list("pk", flat=True))
+        Run.objects.filter(job__in=stuck, status=Run.RUNNING).update(status=Run.FAILED)
+        Job.objects.filter(pk__in=stuck).update(
+            status=Job.FAILED, message=_NOT_SAVED, finished=timezone.now())
 
 
 def _run(job_id: int, work: Callable[[Job], None]) -> None:

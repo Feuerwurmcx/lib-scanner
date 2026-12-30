@@ -11,8 +11,11 @@ from libscanner.kubectl import CollectError
 from libscanner.ui import clients, jobs, services
 from libscanner.ui.dojo import DojoError
 from libscanner.ui.forms import AddressForm, EnvironmentForm, PlainTagForm, TargetFormSet
-from libscanner.ui.models import ClusterTarget, Config, Environment, Job, PlainTag, Product
+from libscanner.ui.models import (ClusterTarget, Config, Environment, Job, PlainTag, Product,
+                                  environment_signature)
 
+_CHANGED = ("Die Umgebung wurde inzwischen geändert. Lade die Seite neu und trag deine "
+            "Änderung noch einmal ein.")
 _SWITCHED = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts gespeichert."
 
 
@@ -84,9 +87,13 @@ def _environment_forms(prefix, data=None, environment=None, known_tags=(), tag="
     return form, TargetFormSet(data, prefix=prefix + "-ziel", initial=rows)
 
 
-def _settings_page(request, address_form=None, new=None, changed=None, error="",
-                   product_error=""):
-    """The settings page. ``new`` and ``changed`` (pk) carry forms with errors."""
+def _settings_page(request, address_form=None, new=None, changed=None, signatures=None,
+                   error="", product_error=""):
+    """The settings page. ``new`` and ``changed`` (pk) carry forms with errors.
+
+    ``signatures`` (pk) are those a refused request came with: its forms must not
+    get fresh ones, or sending them again would overwrite what it did not see.
+    """
     config = Config.load()
     product = config.product
     fresh = request.GET.get("neu") == "1"  # the link "Neu laden"
@@ -118,13 +125,14 @@ def _settings_page(request, address_form=None, new=None, changed=None, error="",
         plain = list(product.plain_tags.all())
         sorted_tags = {e.tag for e in environments} | {p.tag for p in plain}
         contexts, context_error = _contexts(fresh)
-        changed = changed or {}
+        changed, signatures = changed or {}, signatures or {}
         context.update(
             contexts=contexts,
             context_error=context_error,
             environments=[
                 (e, *(changed.get(e.pk)
-                      or _environment_forms("env%d" % e.pk, environment=e)))
+                      or _environment_forms("env%d" % e.pk, environment=e)),
+                 signatures[e.pk] if e.pk in signatures else e.signature())
                 for e in environments],
             new=new or _environment_forms(
                 "neu", known_tags=product.known_tags, tag=request.GET.get("tag", "")),
@@ -193,6 +201,7 @@ def _current_product(request):
 def _save_environment(request, product, environment=None):
     """Create or change an environment from the POST data; else show the errors."""
     pk = environment.pk if environment else None
+    signature = request.POST.get("signature", "")  # of the state the form was made from
     form, targets = _environment_forms("env%d" % pk if pk else "neu", request.POST,
                                        environment, known_tags=product.known_tags)
     valid = form.is_valid()
@@ -205,6 +214,12 @@ def _save_environment(request, product, environment=None):
                 environment = Environment.objects.filter(pk=pk, product=product).first()
             else:
                 environment = _new_environment(product, form)
+            # Another tab may have saved since: what it added must not get lost.
+            # Sending the stored state again (a double click) changes nothing.
+            if (pk and environment and signature != environment.signature()
+                    and environment_signature(targets.targets, form.cleaned_data["ignored"])
+                    != environment.signature()):
+                form.add_error(None, _CHANGED)
             if environment and not form.errors:
                 environment.ignored_containers = form.cleaned_data["ignored"]
                 environment.save()
@@ -218,7 +233,8 @@ def _save_environment(request, product, environment=None):
             return _settings_page(request, error="Die Umgebung wurde inzwischen gelöscht. Es "
                                                  "wurde nichts gespeichert.")
     if pk:
-        return _settings_page(request, changed={pk: (form, targets)})
+        return _settings_page(request, changed={pk: (form, targets)},
+                              signatures={pk: signature})
     return _settings_page(request, new=(form, targets))
 
 
@@ -252,7 +268,15 @@ def change_environment(request, pk):
 
 @require_POST
 def delete_environment(request, pk):
-    get_object_or_404(Environment, pk=pk, product=Config.load().product).delete()
+    product = Config.load().product
+    signature = request.POST.get("signature", "")
+    with transaction.atomic():
+        environment = get_object_or_404(Environment, pk=pk, product=product)
+        stale = signature != environment.signature()
+        if not stale:
+            environment.delete()
+    if stale:
+        return _settings_page(request, error=_CHANGED, signatures={pk: signature})
     return redirect("einstellungen")
 
 

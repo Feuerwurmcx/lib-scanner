@@ -158,12 +158,22 @@ def test_a_job_that_ended_meanwhile_does_not_break_the_start(job_db, monkeypatch
     assert _run_to_end(product, lambda job: None).status == "fertig"
 
 
-def test_a_second_refusal_means_busy(job_db, monkeypatch):
+def _refuse_every_insert(monkeypatch):
     def create(**fields):
-        raise IntegrityError("one_running_job")
+        raise IntegrityError("refused")
 
     monkeypatch.setattr(Job.objects, "create", create)
+
+
+def test_a_second_refusal_means_busy_while_a_job_runs(busy, monkeypatch):
+    _refuse_every_insert(monkeypatch)
     with pytest.raises(jobs.Busy):
+        jobs.start(make_product(), "test", lambda job: None)
+
+
+def test_another_refusal_is_not_taken_for_busy(job_db, monkeypatch):
+    _refuse_every_insert(monkeypatch)
+    with pytest.raises(IntegrityError, match="refused"):
         jobs.start(make_product(), "test", lambda job: None)
 
 
@@ -176,13 +186,22 @@ def test_a_job_whose_end_could_not_be_saved_is_ended_by_the_next_start(job_db, m
         return real()
 
     monkeypatch.setattr(jobs.time, "sleep", lambda seconds: None)
-    stuck = _run_to_end(product, lambda job: monkeypatch.setattr(jobs.timezone, "now", now))
+    other = Run.objects.create(product=product, environment_tag="dev")  # of no job
+
+    def work(job):
+        for status in ("laeuft", "gueltig"):
+            Run.objects.create(product=product, job=job, environment_tag="dev", status=status)
+        monkeypatch.setattr(jobs.timezone, "now", now)
+
+    stuck = _run_to_end(product, work)
     assert stuck.status == "laeuft"
     monkeypatch.setattr(jobs.timezone, "now", real)
     assert _run_to_end(product, lambda job: None).status == "fertig"
     stuck = _job(stuck.pk)
     assert stuck.status == "fehler" and stuck.finished is not None
     assert "ließ sich nicht speichern" in stuck.message
+    assert sorted(r.status for r in stuck.runs.all()) == ["fehler", "gueltig"]
+    assert Run.objects.get(pk=other.pk).status == "laeuft"
 
 
 def test_a_terminal_that_cannot_be_written_does_not_stop_the_saving(job_db, monkeypatch):
