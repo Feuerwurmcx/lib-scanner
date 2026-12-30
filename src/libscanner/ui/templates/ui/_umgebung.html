@@ -1,0 +1,22 @@
+{% comment %}The fields of one environment. Needs form, targets, contexts.{% endcomment %}
+{% if form.non_field_errors or targets.non_form_errors %}<p class="error">{{ form.non_field_errors|join:" " }} {{ targets.non_form_errors|join:" " }}{% if form.non_field_errors %} <a href="{% url 'einstellungen' %}">Einstellungen neu öffnen</a>{% endif %}</p>{% endif %}
+{{ targets.management_form }}
+<div class="scroll"><table class="targets">
+  <thead><tr><th>Kontext</th><th>Namespace</th><th>Selektor</th><th>Entfernen</th></tr></thead>
+  <tbody>{% for row in targets %}
+    <tr>
+      <td>{% if contexts is None %}<input type="text" name="{{ row.context.html_name }}" value="{{ row.context.value|default_if_none:'' }}" aria-label="Kontext" placeholder="Kontext">{% else %}<select name="{{ row.context.html_name }}" aria-label="Kontext">
+        <option value="">Kontext wählen</option>{% with chosen=row.context.value|default_if_none:'' %}{% for name in contexts %}
+        <option value="{{ name }}"{% if name == chosen %} selected{% endif %}>{{ name }}</option>{% endfor %}{% if chosen and chosen not in contexts %}
+        <option value="{{ chosen }}" selected>{{ chosen }}</option>{% endif %}{% endwith %}
+      </select>{% endif %}</td>
+      <td><input type="text" name="{{ row.namespace.html_name }}" value="{{ row.namespace.value|default_if_none:'' }}" aria-label="Namespace"></td>
+      <td><input type="text" name="{{ row.selector.html_name }}" value="{{ row.selector.value|default_if_none:'' }}" aria-label="Selektor" placeholder="optional"></td>
+      <td><input type="checkbox" name="{{ row.DELETE.html_name }}" aria-label="Ziel entfernen"{% if row.DELETE.value %} checked{% endif %}></td>
+    </tr>{% if row.errors %}
+    <tr><td colspan="4" class="error">{% for errors in row.errors.values %}{{ errors|join:" " }} {% endfor %}</td></tr>{% endif %}{% endfor %}
+  </tbody>
+</table></div>
+<label class="field">Ignorierte Container
+  <input type="text" name="{{ form.ignored.html_name }}" value="{{ form.ignored.value|default_if_none:'' }}"></label>
+{% if form.ignored.errors %}<p class="error">{{ form.ignored.errors|join:" " }}</p>{% endif %}

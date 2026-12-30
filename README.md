@@ -6,7 +6,9 @@ tatsächlich startet oder öffnet, und ordnet jedes Finding dem Paket zu, zu dem
 die Datei gehört. Daraus entsteht ein Bericht, der zeigt, welcher verwundbare
 Code geladen wurde und welcher nie angefasst wurde.
 
-Das Werkzeug stuft ein, es schließt keine Findings. Die Lücke bleibt im Image.
+Das Werkzeug stuft ein und schließt von sich aus kein Finding. Wer eines nach
+eigener Prüfung schließen will, kann das in der [Oberfläche](#oberfläche)
+bewusst tun, mit Kommentar. Die Lücke bleibt dabei im Image.
 
 ## So funktioniert es
 
@@ -20,6 +22,12 @@ Das Werkzeug stuft ein, es schließt keine Findings. Die Lücke bleibt im Image.
    Inventar der installierten Pakete aus den Pods in ein Lauf-Verzeichnis.
 5. `lib-scanner report` vergleicht Findings, Inventar und Mitschnitt und
    schreibt den Bericht.
+
+Die RPM-Pakete erfragt das Inventar beim Programm `rpm` im Image. Fehlt `rpm`
+dort, wird die Paketdatenbank (Format ndb, SUSE) direkt gelesen; andere
+Formate ergeben ein unvollständiges Inventar. Ist das Inventar unvollständig,
+bekommen `rpm`-Findings, deren Paket nicht in der Liste steht,
+`nicht_zuordenbar`, nicht `nicht_im_image`.
 
 ## Voraussetzungen
 
@@ -65,15 +73,12 @@ echte `strace`-Ausgabe geprüft. Der Ende-zu-Ende-Ablauf misst eine Anwendung
 mit dem Starter, nimmt das Inventar desselben Images auf und erzeugt daraus
 mit `lib-scanner report` den Bericht.
 
-Noch nicht gelaufen sind:
+Ein Lauf in einem echten Kubernetes-Cluster mit echten DefectDojo-Findings hat
+stattgefunden. Nicht bestätigt sind bisher ein Lauf aus der CI und ein Lauf auf
+x86_64.
 
-- ein Lauf in einem echten Kubernetes-Cluster (Zulassung des Init-Containers,
-  `kubectl exec` aus der CI, echter DefectDojo-Export),
-- ein Lauf auf x86_64.
-
-Bis der erste Lauf im Cluster die Messung dort bestätigt hat, dürfen die
-Urteile `nie_angefasst` und `nicht_im_image` nicht dazu benutzt werden,
-Findings herabzustufen.
+Die Urteile gelten nur für das gemessene Image. Die Images für Entwicklung und
+Produktion (dev und prod) können verschieden sein.
 
 ## Installation
 
@@ -84,7 +89,8 @@ Wurzelverzeichnis dieses Repositorys:
 pip install .
 ```
 
-Danach steht der Befehl `lib-scanner` bereit.
+Danach steht der Befehl `lib-scanner` bereit. Für die Oberfläche braucht es
+mehr, siehe [Oberfläche](#oberfläche).
 
 ## Schnellstart
 
@@ -212,6 +218,158 @@ Die Zahl der Neustarts steht im Kopf des Berichts.
 Exit-Codes von `lib-scanner`: 0 in Ordnung, 2 ungültiger Lauf, 1 alles andere
 (zum Beispiel falsche Optionen oder ein Fehler beim Lesen der Findings).
 
+## Oberfläche
+
+Eine Oberfläche im Browser startet Läufe und Berichte, prüft, welche
+Paketversionen in Ihren Umgebungen laufen, und schließt Findings in DefectDojo.
+Sie ist nur für den eigenen Rechner gedacht: Der Server hört nur auf
+`127.0.0.1`, es gibt keine Anmeldung und keine Benutzer. Machen Sie ihn nicht
+für andere erreichbar, auch nicht über einen Tunnel oder Proxy.
+
+**Stand:** Die Oberfläche ist bisher nur gegen nachgebaute Gegenstellen
+getestet, **nicht gegen ein echtes DefectDojo**. Wie DefectDojo Findings liest
+und schließt, ist am öffentlichen Quelltext (Version 3.6.300) geprüft. Eine
+andere Version kann sich anders verhalten.
+
+### Ausprobieren mit Beispieldaten
+
+Aus einem Checkout dieses Repositorys (macOS oder Linux, Python ab 3.10):
+
+```
+python3 -m venv .venv
+.venv/bin/pip install '.[ui]'
+.venv/bin/python tests/ui/demo.py
+```
+
+Die ausgegebene Adresse öffnen. Alles sind Beispieldaten: DefectDojo und
+`kubectl` sind nachgebaut, nichts geht an ein echtes System, und Ihr
+`DEFECTDOJO_TOKEN` und Ihre `KUBECONFIG` werden nicht benutzt. Die Daten liegen
+in einem temporären Verzeichnis, das Strg+C wieder löscht. Die Links nach
+DefectDojo führen ins Leere.
+
+`--leer` beginnt ohne Einstellungen, Läufe und Verlauf, `--port N` legt den Port
+fest, `--viele` füllt den Verlauf über mehrere Seiten, `--stoerung` zeigt, was
+passiert, wenn DefectDojo beim Nachfragen den Token ablehnt.
+
+### Installation und Start
+
+```
+pip install '.[ui]'
+export DEFECTDOJO_TOKEN=...
+lib-scanner ui
+```
+
+Die Oberfläche braucht Python ab 3.10; `collect` und `report` laufen weiter ab
+3.8 und ohne Zusatzpakete. Sie läuft auf `http://127.0.0.1:8642/` und öffnet den
+Browser. Strg+C beendet sie sicher, auch während einer Prüfung: Die liest nur,
+und der Vorgang steht beim nächsten Start auf „abgebrochen“.
+
+- **Token:** nur aus `DEFECTDOJO_TOKEN`, nie in Datenbank, Seite oder Log. Er
+  braucht in DefectDojo Leserecht **und Schreibrecht** für die Findings des
+  Produkts, sonst lässt sich nichts schließen.
+- **Eigene Zertifizierungsstelle:** `export SSL_CERT_FILE=/PFAD/ZUR/CA-DATEI`,
+  vor dem Start. Die TLS-Prüfung lässt sich nicht abschalten.
+- **Cluster:** `kubectl` muss die Kontexte kennen, und Sie brauchen in jedem
+  Namespace die Berechtigung für `kubectl get pods` und `kubectl exec`.
+- Optionen: `--data VERZEICHNIS`, `--port N`, `--no-browser`, `--kubectl PFAD`.
+
+### Einstellungen, in dieser Reihenfolge
+
+1. **Adresse** des DefectDojo speichern. Nehmen Sie `https://`; über `http://`
+   geht der Token unverschlüsselt über das Netz.
+2. **Produkt** aus der Liste wählen.
+3. **Umgebungen** anlegen: ein Tag, wie es an den Findings steht (etwa `dev`
+   oder `prod`), und ein oder mehrere Ziele aus Kontext, Namespace und
+   Label-Selektor. Tragen Sie alle Namespaces ein, deren Images in dieses
+   Produkt gescannt werden. Einen fehlenden kann das Werkzeug nicht erkennen.
+   **Ignorierte Container** (Vorgabe: `istio-proxy`) sind Container, die die
+   Prüfung in dieser Umgebung nie liest. Ein Paket, das nur noch dort
+   installiert ist, sperrt „Behoben“ deshalb **nicht**. Tragen Sie nur
+   Container ein, deren Images nicht in dieses Produkt gescannt werden.
+4. **Tags** einordnen: Jedes andere Tag an einem Finding, etwa ein Modulname,
+   muss als „Keine Umgebung“ eingetragen sein.
+
+Danach unter **Läufe** einen Lauf starten (wie `collect`: Die Messung muss
+vorher ausgerollt sein und die Tests müssen gelaufen sein) und daraus einen
+Bericht erstellen (wie `report`, mit DefectDojo als Quelle).
+
+### Was die Prüfung im Cluster tut
+
+Nach jedem Bericht und auf Knopfdruck liest die Oberfläche, welche Pakete in
+den laufenden Containern **aller eingetragenen Umgebungen** installiert sind,
+**auch in prod**. Vor dem Schließen liest sie nur bei „Behoben“ neu, und nur
+die Umgebungen, deren Tag an den angehakten Findings steht und deren letzte
+Prüfung fehlt, fehlgeschlagen oder älter als 60 Minuten ist.
+
+Sie liest nur: `kubectl get` und `kubectl exec` mit `ls`, `cat` und `find`.
+Nichts wird in den Pod geschrieben, und das Mess-Kit ist dafür nicht nötig.
+Container, deren Name unter „Ignorierte Container“ steht (Vorgabe:
+`istio-proxy`), liest sie **nie**, auch nicht als Init-Container. Ein Paket, das
+nur dort noch installiert ist, fällt nicht auf.
+
+Anders ist nur ein Lauf: Er ruft wie `collect` das Mess-Kit im gemessenen Pod
+auf und führt dabei dessen Exec-Probes einmal aus. Das Mess-Kit gehört
+weiterhin nicht in die Produktion.
+
+### Schließen
+
+Ein Finding anhaken, Grund wählen, Kommentar prüfen, schließen. Status und
+Kommentar gehen an DefectDojo; verknüpfte Jira-Tickets können sich mitändern.
+
+| Grund | Voraussetzung | Beim nächsten Import |
+|---|---|---|
+| Behoben | Prüfung in jeder Umgebung des Findings erfolgreich | öffnet sich wieder, falls noch gemeldet |
+| False Positive | eigener Kommentar | bleibt zu |
+| Out of Scope | eigener Kommentar | bleibt zu |
+
+**„Behoben“ ist gesperrt**, wenn für das Finding auch nur eines davon gilt:
+
+- In einer seiner Umgebungen läuft noch die gemeldete oder eine ältere Version.
+- Eine seiner Umgebungen ist nicht prüfbar: kein Zugriff, keine laufenden Pods,
+  Paketdatenbank fehlt oder ist unlesbar, Version nicht vergleichbar,
+  Paketart `cargo` oder unbekannt, kein Paketname oder keine Version am Finding.
+- Es trägt ein Tag, das weder Umgebung noch „Keine Umgebung“ ist.
+- Es trägt kein Tag einer Umgebung.
+
+Eine Prüfung, die älter als 60 Minuten ist, wird vor dem Schließen wiederholt.
+Ergibt die Prüfung dann etwas anderes, als die Seite gezeigt hat, wird das
+Finding übersprungen, damit es nicht mit einem überholten Kommentar geschlossen
+wird. Alle angehakten Findings bekommen denselben Kommentar: Wird eines davon
+übersprungen, kann die Zeile über sein Paket trotzdem bei den anderen stehen.
+Laufende Workloads sind alles, was die Prüfung sieht: CronJobs zwischen zwei
+Läufen oder auf null skalierte Deployments fehlen. Fertige Init-Container werden
+nicht gelesen: Steckt die alte Version noch in einem davon, läuft sie beim
+nächsten Start des Pods wieder. „Neuer“ heißt auch nicht, dass die Lücke behoben
+ist.
+
+**Beim ersten echten Schließen nur genau ein Finding anhaken** und danach in
+DefectDojo nachsehen: Ist es inaktiv, mit dem richtigen Status und mit Ihrem
+Kommentar? Erst dann mehrere auf einmal schließen.
+
+### Verlauf
+
+Der Verlauf zeigt jeden Schließvorgang mit Kommentar und dem Prüfergebnis, auf
+dem er beruhte. Der Stand wird mit jedem Bericht und mit „Stand aktualisieren“
+abgefragt.
+
+- **Wieder geöffnet:** Das Finding war geschlossen und ist in DefectDojo wieder
+  aktiv. Bei „Behoben“ sieht der Scan vermutlich noch ein altes Image mit der
+  alten Version.
+- **Ergebnis unbekannt:** Das Schließen wurde abgeschickt, aber es steht nicht
+  fest, ob es ankam, zum Beispiel nach einer Zeitüberschreitung. Das Finding
+  lässt sich so lange nicht erneut anhaken; nichts wird automatisch wiederholt.
+  Sehen Sie in DefectDojo nach oder aktualisieren Sie den Stand. Ist das Finding
+  dann zehn Minuten nach dem Abschicken immer noch aktiv, gilt das Schließen als
+  nicht wirksam. Der Kommentar kann trotzdem schon dort stehen.
+
+### Wo die Daten liegen
+
+In `~/.lib-scanner/` (nur für den eigenen Benutzer lesbar), mit `--data`
+änderbar: die Datenbank (SQLite) mit Einstellungen, Berichten und Verlauf und
+unter `laeufe/` die eingesammelten Messungen. Darin stehen interne Namen wie
+Namespaces und Pfade, der Token nicht. Das Verzeichnis gehört in kein
+Repository.
+
 ## Entwicklung
 
 ```
@@ -295,10 +453,10 @@ folgenden, wenn sie auf den Lauf zutreffen.
 - Java, Node.js, C++ und Embedded sind nicht vorgesehen. Gemessen wird nicht in
   Produktion.
 
-## Ausblick: Stufe 2
+## Ausblick
 
-Stufe 2 soll das Ergebnis nach DefectDojo zurückschreiben, als befristete
-Risikoakzeptanz mit dem Beleg als Notiz, bei jedem neuen Image erneut
-bestätigt, und es als VEX ausgeben („not affected, vulnerable code not in
-execute path"). Voraussetzung ist, dass sich die Berichte aus Stufe 1 in der
+Später soll das Werkzeug das Ergebnis nach DefectDojo zurückschreiben, als
+befristete Risikoakzeptanz mit dem Beleg als Notiz, bei jedem neuen Image
+erneut bestätigt, und es als VEX ausgeben („not affected, vulnerable code not
+in execute path"). Voraussetzung ist, dass sich die Berichte aus Stufe 1 in der
 Praxis als verlässlich erwiesen haben. Das ist noch nicht gebaut.

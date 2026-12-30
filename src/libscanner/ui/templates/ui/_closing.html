@@ -1,0 +1,11 @@
+{% comment %}What the last closing did. Needs closing (services.ClosingSummary or None).{% endcomment %}
+{% if closing %}<div class="card pad closing" role="status">
+  <h2>Ergebnis des Schließens</h2>
+  <p class="dim">{{ closing.job.started|date:"d.m.Y H:i" }}{% if closing.reason %}, Grund „{{ closing.reason }}“{% endif %}</p>
+  {% if closing.job.status != "fertig" %}<p class="error message">Nicht zu Ende gebracht{% if closing.job.progress %} (Stand: {{ closing.job.progress }}){% endif %}. {{ closing.job.message }}</p>{% endif %}
+  <p><span class="st {% if closing.closed %}ok{% else %}unk{% endif %}">{{ closing.closed }} geschlossen</span></p>
+  {% for results in closing.others %}<p><span class="st {% if results.failed %}bad{% else %}unk{% endif %}">{{ results.title }}</span></p>
+  <ul>{% for message, findings in results.messages %}
+    <li><span class="message">{{ message|default:"Der Vorgang endete, bevor das Ergebnis feststand." }}</span><div class="small">{% for label, url in findings %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ label }}</a>{% if not forloop.last %}, {% endif %}{% endfor %}</div></li>{% endfor %}
+  </ul>{% endfor %}
+</div>{% endif %}

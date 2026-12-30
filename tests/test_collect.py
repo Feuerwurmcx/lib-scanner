@@ -147,6 +147,47 @@ def test_preflight_no_raises(tmp_path):
     assert len(k.calls) == 1
 
 
+def _preflight_error(tmp_path, stdout, rc, stderr):
+    k = FakeKubectl(pods=[k8s_pod("web-1")])
+
+    def runner(argv, **kwargs):
+        k.calls.append(argv)
+        return subprocess.CompletedProcess(argv, rc, stdout.encode(), stderr.encode())
+
+    with pytest.raises(CollectError) as caught:
+        run(tmp_path, runner)
+    assert len(k.calls) == 1
+    return str(caught.value)
+
+
+@pytest.mark.parametrize("stdout", ["no\n", "no - no RBAC policy matched\n"])
+def test_preflight_no_names_the_missing_permission(tmp_path, stdout):
+    message = _preflight_error(tmp_path, stdout, 1, "Warning: resource is not namespace "
+                                                    "scoped\n")
+    assert message.startswith("Keine Berechtigung") and "Warning" not in message
+
+
+def test_preflight_no_keeps_what_kubectl_says_besides_warnings(tmp_path):
+    message = _preflight_error(tmp_path, "no\n", 1, "Warning: x\nerror: webhook denied\n")
+    assert message.startswith("Keine Berechtigung")
+    assert message.endswith("\nerror: webhook denied") and "Warning" not in message
+
+
+@pytest.mark.parametrize("stderr", [
+    "Unable to connect to the server: dial tcp: no such host",
+    "error: You must be logged in to the server (Unauthorized)",
+    'error: context "weg" does not exist'])
+def test_preflight_failure_shows_what_kubectl_says(tmp_path, stderr):
+    message = _preflight_error(tmp_path, "", 1, stderr + "\n")
+    assert message == "kubectl konnte die Berechtigung nicht prüfen:\n" + stderr
+
+
+def test_preflight_failure_without_stderr_names_the_answer(tmp_path):
+    message = _preflight_error(tmp_path, "vielleicht\n", 0, "")
+    assert message == ("kubectl konnte die Berechtigung nicht prüfen:\n"
+                       "Antwort 'vielleicht' (Exit 0)")
+
+
 def test_preflight_garbage_output_raises(tmp_path):
     k = FakeKubectl(pods=[k8s_pod("web-1")], can_i="", can_i_rc=0)
     with pytest.raises(CollectError):
@@ -338,3 +379,15 @@ def test_invalid_lifecycle_command_raises(tmp_path):
     lifecycle = {"preStop": {"exec": {"command": "sh -c x"}}}
     with pytest.raises(CollectError, match="preStop"):
         run(tmp_path, FakeKubectl(pods=[k8s_pod("web-1", lifecycle=lifecycle)]))
+
+
+def test_progress_is_reported_before_each_pod(tmp_path):
+    k = FakeKubectl(pods=[k8s_pod("a"), k8s_pod("b")])
+    seen = []
+
+    def progress(number, total, name):
+        seen.append((number, total, name, len(k.exec_argvs())))
+
+    assert run(tmp_path, k, progress=progress) == ["a", "b"]
+    assert [s[:3] for s in seen] == [(1, 2, "a"), (2, 2, "b")]
+    assert seen[0][3] == 0 and 0 < seen[1][3] < len(k.exec_argvs())  # before the pod

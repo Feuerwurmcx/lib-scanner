@@ -1,0 +1,26 @@
+{% load static %}<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}Start{% endblock %} · lib-scanner</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="{% static 'ui/ui.css' %}">
+<script src="{% static 'ui/ui.js' %}" defer></script>
+</head>
+<body>
+<header class="top"><div class="in">
+  <div class="logo"><i></i>lib-scanner</div>
+  <nav aria-label="Hauptmenü">{% with page=request.resolver_match.url_name %}
+    <a href="{% url 'laeufe' %}"{% if page == 'laeufe' %} class="on" aria-current="page"{% endif %}>Läufe</a>
+    <a href="{% url 'findings' %}"{% if page == 'findings' %} class="on" aria-current="page"{% endif %}>Findings</a>
+    <a href="{% url 'verlauf' %}"{% if page == 'verlauf' %} class="on" aria-current="page"{% endif %}>Verlauf</a>
+    <a href="{% url 'einstellungen' %}"{% if page == 'einstellungen' %} class="on" aria-current="page"{% endif %}>Einstellungen</a>
+  {% endwith %}</nav>
+</div></header>
+
+<main class="in">
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

@@ -1,4 +1,4 @@
-"""Command line: ``lib-scanner report`` (more sub-commands follow)."""
+"""Command line: ``lib-scanner report``, ``collect`` and ``ui``."""
 import argparse
 import http.client
 import math
@@ -7,10 +7,9 @@ import sys
 from typing import List, NoReturn, Optional
 
 from libscanner.collect import CollectError, collect
-from libscanner.findings import fetch_findings, filter_by_tags, load_findings_file
-from libscanner.report import build_report, remove_reports, write_reports
+from libscanner.findings import fetch_findings, load_findings_file
+from libscanner.report import DEFAULT_THRESHOLD, remove_reports, report_of, write_reports
 from libscanner.rundir import InvalidRun, load_run
-from libscanner.verdict import judge
 
 EXIT_OK, EXIT_ERROR, EXIT_INVALID_RUN = 0, 1, 2
 
@@ -34,6 +33,16 @@ def _percent(text: str) -> float:
     return value
 
 
+def _port(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("keine ganze Zahl: %r" % text)
+    if not 0 <= value <= 65535:
+        raise argparse.ArgumentTypeError("muss eine Zahl von 0 bis 65535 sein: %r" % text)
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="lib-scanner")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
@@ -45,7 +54,8 @@ def _build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--defectdojo-url", metavar="URL")
     rep.add_argument("--product-id", type=int, metavar="N")
     rep.add_argument("--tag", action="append", default=[], metavar="T")
-    rep.add_argument("--coverage-threshold", type=_percent, default=80.0, metavar="ZAHL")
+    rep.add_argument("--coverage-threshold", type=_percent, default=DEFAULT_THRESHOLD,
+                     metavar="ZAHL")
     rep.add_argument("--image-digest", metavar="D")
     col = sub.add_parser("collect", help="Messdaten aus Pods per kubectl exec einsammeln")
     col.add_argument("--namespace", required=True, metavar="N")
@@ -54,6 +64,11 @@ def _build_parser() -> argparse.ArgumentParser:
     col.add_argument("--out", required=True, metavar="DIR")
     col.add_argument("--kubectl", default="kubectl", metavar="PFAD")
     col.add_argument("--context", metavar="K")
+    web = sub.add_parser("ui", help="lokale Oberfläche im Browser starten")
+    web.add_argument("--data", default="~/.lib-scanner", metavar="DIR")
+    web.add_argument("--port", type=_port, default=8642, metavar="N")
+    web.add_argument("--no-browser", action="store_true")
+    web.add_argument("--kubectl", default="kubectl", metavar="PFAD")
     return parser
 
 
@@ -96,10 +111,7 @@ def _report(args: argparse.Namespace) -> int:
             findings = load_findings_file(args.findings)
         else:
             findings = fetch_findings(args.defectdojo_url, token, args.product_id)
-        kept, dropped = filter_by_tags(findings, args.tag)
-        judged = judge(kept, run.inventory, run.events)
-        report = build_report(run, judged, args.coverage, args.coverage_threshold,
-                              args.tag, dropped)
+        report = report_of(run, findings, args.coverage, args.coverage_threshold, args.tag)
         write_reports(report, args.out)
     except (ValueError, OSError, http.client.HTTPException) as exc:
         _err("Fehler: %s" % exc)
@@ -120,6 +132,13 @@ def _collect(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _ui(args: argparse.Namespace) -> int:
+    # imported here: collect and report must not load the web interface
+    from libscanner.ui.start import run_ui
+
+    return run_ui(args.data, args.port, not args.no_browser, args.kubectl)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_parser()
     try:
@@ -133,6 +152,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _report(args)
     if args.command == "collect":
         return _collect(args)
+    if args.command == "ui":
+        return _ui(args)
     return EXIT_ERROR  # pragma: no cover
 
 

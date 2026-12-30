@@ -9,43 +9,14 @@ import os
 import subprocess
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
+from libscanner.kubectl import CollectError, Kubectl
 from libscanner.rundir import write_lauf, write_pod
 
 _LSREC = "/lsrec/lsrec.py"
 _RUN = "/lsrec/run"
 _EXEC_TIMEOUT = 600
-_TIMEOUT = 60
 _PROBE_KEYS = ("livenessProbe", "readinessProbe", "startupProbe")
 _HOOK_KEYS = ("postStart", "preStop")
-
-
-class CollectError(Exception):
-    pass
-
-
-class _Kubectl:
-    def __init__(self, base: Sequence[str], context: Optional[str],
-                 runner: Callable) -> None:
-        self.base = list(base)
-        if context:
-            self.base += ["--context", context]
-        self.runner = runner
-
-    def run(self, args: Sequence[str], timeout: int = _TIMEOUT,
-            check: bool = True) -> Tuple[int, bytes, str]:
-        argv = self.base + list(args)
-        try:
-            res = self.runner(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              timeout=timeout)
-        except subprocess.TimeoutExpired:
-            raise CollectError("Zeitüberschreitung (%d s): %s" % (timeout, " ".join(argv)))
-        except OSError as exc:
-            raise CollectError("kubectl nicht ausführbar (%s): %s" % (exc, " ".join(argv)))
-        stderr = (res.stderr or b"").decode("utf-8", errors="replace").strip()
-        if check and res.returncode != 0:
-            raise CollectError("Befehl fehlgeschlagen (Exit %s): %s\n%s"
-                               % (res.returncode, " ".join(argv), stderr))
-        return res.returncode, res.stdout or b"", stderr
 
 
 def _image_digest(image_id: Any, pod: str) -> str:
@@ -62,6 +33,21 @@ def _exec_command(handler: Any, pod: str, key: str) -> Optional[List[str]]:
     if not isinstance(command, list) or not all(isinstance(a, str) for a in command):
         raise CollectError("Pod %s: %s hat keinen gültigen exec.command" % (pod, key))
     return list(command)
+
+
+def _check_permission(kc: Kubectl, namespace: str) -> None:
+    """Only a ``no`` is a missing permission; anything else is kubectl failing."""
+    rc, out, err = kc.run(["auth", "can-i", "create", "pods/exec", "-n", namespace], check=False)
+    answer = out.decode("utf-8", errors="replace").strip()
+    if answer == "yes":
+        return
+    if answer == "no" or answer.startswith("no "):  # "no - <reason>"
+        message = ("Keine Berechtigung für 'kubectl exec' in Namespace %s. Der Weg über das "
+                   "Container-Log ist noch nicht umgesetzt." % namespace)
+        rest = "\n".join(line for line in err.splitlines() if not line.startswith("Warning:"))
+        raise CollectError("\n".join(filter(None, (message, rest.strip()))))
+    raise CollectError("kubectl konnte die Berechtigung nicht prüfen:\n%s"
+                       % (err or "Antwort %r (Exit %s)" % (answer, rc)))
 
 
 def _describe_pod(item: dict, container: str) -> dict:
@@ -106,7 +92,7 @@ def _json_object(raw: bytes, what: str) -> dict:
     return data
 
 
-def _collect_pod(kc: _Kubectl, namespace: str, container: str, meta: dict) -> Tuple[dict, dict, List[dict]]:
+def _collect_pod(kc: Kubectl, namespace: str, container: str, meta: dict) -> Tuple[dict, dict, List[dict]]:
     name = meta["name"]
     pod_args = ["exec", "-n", namespace, name, "-c", container, "--"]
 
@@ -131,22 +117,20 @@ def _collect_pod(kc: _Kubectl, namespace: str, container: str, meta: dict) -> Tu
 
 def collect(namespace: str, selector: str, container: str, out_dir: str,
             kubectl: Sequence[str] = ("kubectl",),
-            runner: Optional[Callable] = None, context: Optional[str] = None) -> List[str]:
+            runner: Optional[Callable] = None, context: Optional[str] = None,
+            progress: Optional[Callable[[int, int, str], None]] = None) -> List[str]:
     """Collect measurement data of all matching pods into ``out_dir``.
 
     Returns the names of the collected pods. ``runner`` defaults to
-    ``subprocess.run`` (resolved at call time).
+    ``subprocess.run`` (resolved at call time). ``progress`` is called before
+    each pod with its number (from 1), the number of pods and its name.
     """
     if os.path.exists(os.path.join(out_dir, "lauf.json")):
         raise CollectError("%s enthält schon ein lauf.json; Läufe werden nicht vermischt"
                            % out_dir)
-    kc = _Kubectl(kubectl, context, runner if runner is not None else subprocess.run)
+    kc = Kubectl(kubectl, context, runner if runner is not None else subprocess.run)
 
-    _, out, _ = kc.run(["auth", "can-i", "create", "pods/exec", "-n", namespace], check=False)
-    if out.decode("utf-8", errors="replace").strip() != "yes":
-        raise CollectError(
-            "Keine Berechtigung für 'kubectl exec' in Namespace %s. Der Weg über das "
-            "Container-Log ist noch nicht umgesetzt." % namespace)
+    _check_permission(kc, namespace)
 
     _, out, _ = kc.run(["get", "pods", "-n", namespace, "-l", selector, "-o", "json"])
     try:
@@ -164,7 +148,9 @@ def collect(namespace: str, selector: str, container: str, out_dir: str,
     metas = [_describe_pod(item, container) for item in items]
     os.makedirs(out_dir, exist_ok=True)
     collected = []  # type: List[str]
-    for meta in metas:
+    for number, meta in enumerate(metas, 1):
+        if progress is not None:
+            progress(number, len(metas), meta["name"])
         beobachtet, inventar, probes = _collect_pod(kc, namespace, container, meta)
         try:
             write_pod(out_dir, meta, beobachtet, inventar, probes)

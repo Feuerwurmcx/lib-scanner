@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from libscanner.pod.elfcrates import crates_in_elf
 from libscanner.pod.recorder import current_ident
+from libscanner.pod.rpmdb import RPM_DB_DIRS, RpmDbError, read_db
 
 _RPM_LIST = ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"]
 # '=' repeats a single-value tag for every file; without it rpm 4.14 reports
@@ -33,11 +34,23 @@ def _entry(type_, name, version, source, files):
 
 def _run_rpm(run, argv):
     # type: (Callable, List[str]) -> Optional[str]
+    """Output of one rpm call; None if it failed.
+
+    FileNotFoundError (there is no rpm program) is passed on to the caller.
+    """
     try:
         # C locale: rpm translates its message prefixes ("error: ") otherwise.
         # This is the inventory's own child, not the app.
         proc = run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                    env=dict(os.environ, LC_ALL="C"))
+    except FileNotFoundError:
+        raise
+    except (PermissionError, NotADirectoryError):
+        # also raised without any rpm, for a PATH entry that cannot be searched
+        # or is not a directory; exists() is False below such an entry
+        if any(os.path.exists(os.path.join(d, argv[0])) for d in os.get_exec_path()):
+            return None
+        raise FileNotFoundError(argv[0])
     except OSError:
         return None
     if proc.returncode != 0:
@@ -49,18 +62,57 @@ def _run_rpm(run, argv):
     return proc.stdout.decode("utf-8", errors="surrogateescape")
 
 
-def rpm_packages(run=subprocess.run):
-    # type: (Callable) -> Tuple[List[Dict[str, Any]], bool]
-    """All installed rpm packages; second value False if rpm was unusable.
+def _rpm_entries(keys, files):
+    # type: (Set[Tuple[str, str]], Dict[Tuple[str, str], List[str]]) -> Tuple[List[Dict[str, Any]], bool]
+    """Inventory entries from (name, version-release) keys and their files."""
+    if keys and not files:
+        return [], False  # packages, but not one file: the file list is broken
+    # A package that only shows up in the file listing is still installed.
+    keys = keys.union(files)
+    pkgs = [_entry("rpm", n, v, "rpmdb", files.get((n, v), [])) for n, v in sorted(keys)]
+    return pkgs, bool(pkgs)
+
+
+def _database_packages(db_dirs):
+    # type: (Sequence[str]) -> Tuple[List[Dict[str, Any]], bool]
+    """Like :func:`rpm_packages`, read from the package database itself."""
+    try:
+        packages = read_db(db_dirs)
+    except RpmDbError:
+        return [], False
+    keys = set()  # type: Set[Tuple[str, str]]
+    files = {}  # type: Dict[Tuple[str, str], List[str]]
+    for package in packages:
+        key = (package.name, "%s-%s" % (package.version, package.release))
+        keys.add(key)
+        if not all(f.startswith("/") for f in package.files):
+            return [], False
+        if package.files:
+            files.setdefault(key, []).extend(package.files)
+    return _rpm_entries(keys, files)
+
+
+def rpm_packages(run=subprocess.run, db_dirs=RPM_DB_DIRS):
+    # type: (Callable, Sequence[str]) -> Tuple[List[Dict[str, Any]], bool]
+    """All installed rpm packages; second value False if the list is unusable.
+
+    Without an rpm program the package database below ``db_dirs`` is read. An
+    rpm that is there but fails is not replaced by that.
 
     An rpm that exits 0 but lists no package is not a complete inventory:
     every rpm finding would otherwise become ``nicht_im_image``. Neither is a
     listing with a malformed line, nor a file listing without a single file.
     """
-    listing = _run_rpm(run, _RPM_LIST)
+    try:
+        listing = _run_rpm(run, _RPM_LIST)
+    except FileNotFoundError:
+        return _database_packages(db_dirs)
     if listing is None:
         return [], False
-    files_out = _run_rpm(run, _RPM_FILES)
+    try:
+        files_out = _run_rpm(run, _RPM_FILES)
+    except FileNotFoundError:
+        return [], False  # rpm was there a moment ago
     if files_out is None:
         return [], False
 
@@ -87,12 +139,7 @@ def rpm_packages(run=subprocess.run):
         if parts[0] in _RPM_IGNORED:
             continue
         keys.add((parts[0], parts[1]))
-    if keys and not files:
-        return [], False  # packages, but not one file: the file query failed
-    # A package that only shows up in the file listing is still installed.
-    keys.update(files)
-    pkgs = [_entry("rpm", n, v, "rpmdb", files.get((n, v), [])) for n, v in sorted(keys)]
-    return pkgs, bool(pkgs)
+    return _rpm_entries(keys, files)
 
 
 def _read_text(path, unreadable):

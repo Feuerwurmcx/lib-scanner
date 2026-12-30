@@ -123,6 +123,25 @@ def test_inventory_lists_rpm_packages(app_image, run_in_kit, tmp_path):
     assert sqlite and sqlite[0]["files"]
 
 
+# the reader of the package database against what the real rpm says
+COMPARE = """
+import json, shutil, sys
+sys.path.insert(0, "/lsrec")
+from libscanner.pod.inventory import rpm_packages
+def missing(*args, **kwargs):
+    raise FileNotFoundError("rpm")
+with_rpm, ok1 = rpm_packages()
+without, ok2 = rpm_packages(run=missing)
+print(json.dumps({"rpm": shutil.which("rpm") is not None, "ok": [ok1, ok2], "count": len(with_rpm), "same": with_rpm == without}))
+"""
+
+
+def test_database_reader_matches_rpm(app_image):
+    result = json.loads(docker_run(app_image, "python3", "-c", COMPARE))
+    assert result["rpm"] is True  # with_rpm really came from the program
+    assert result["ok"] == [True, True] and result["count"] > 50 and result["same"] is True
+
+
 GLIBC = ("libc.so", "libm.so", "libpthread.so", "libdl.so", "librt.so", "libresolv.so",
          "libutil.so", "libanl.so", "libmvec.so", "libnsl.so.1", "libthread_db.so", "ld-linux")
 # how lsrec starts strace (through the loader with --library-path), asked to
