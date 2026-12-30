@@ -21,6 +21,10 @@ Das Werkzeug stuft ein, es schließt keine Findings. Die Lücke bleibt im Image.
 5. `lib-scanner report` vergleicht Findings, Inventar und Mitschnitt und
    schreibt den Bericht.
 
+Die RPM-Pakete erfragt das Inventar beim Programm `rpm` im Image. Fehlt `rpm`
+dort, wird die Paketdatenbank (Format ndb, SUSE) direkt gelesen; andere
+Formate ergeben ein unvollständiges Inventar.
+
 ## Voraussetzungen
 
 - Python 3.8 oder neuer im Image der Anwendung (der Starter und das Inventar
@@ -65,15 +69,11 @@ echte `strace`-Ausgabe geprüft. Der Ende-zu-Ende-Ablauf misst eine Anwendung
 mit dem Starter, nimmt das Inventar desselben Images auf und erzeugt daraus
 mit `lib-scanner report` den Bericht.
 
-Noch nicht gelaufen sind:
+Ein Lauf in einem echten Kubernetes-Cluster mit echten DefectDojo-Findings hat
+stattgefunden. Noch nicht gelaufen ist ein Lauf auf x86_64.
 
-- ein Lauf in einem echten Kubernetes-Cluster (Zulassung des Init-Containers,
-  `kubectl exec` aus der CI, echter DefectDojo-Export),
-- ein Lauf auf x86_64.
-
-Bis der erste Lauf im Cluster die Messung dort bestätigt hat, dürfen die
-Urteile `nie_angefasst` und `nicht_im_image` nicht dazu benutzt werden,
-Findings herabzustufen.
+Die Urteile gelten nur für das gemessene Image. Die Images für Entwicklung und
+Produktion (dev und prod) können verschieden sein.
 
 ## Installation
 

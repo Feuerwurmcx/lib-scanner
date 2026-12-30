@@ -3,6 +3,7 @@ import subprocess
 
 import pytest
 
+from helpers.make_rpmdb import make_rpmdb
 from libscanner.pod.inventory import pypi_packages, rpm_packages
 
 LIST_OUT = (
@@ -34,6 +35,10 @@ def fake_rpm(argv, **kwargs):
     return _result(out.encode("utf-8"))
 
 
+def _raise(exc):
+    raise exc
+
+
 def raise_file_not_found(argv, **kwargs):
     raise FileNotFoundError("rpm")
 
@@ -60,7 +65,7 @@ def test_rpm_same_name_different_versions_are_two_entries():
 
 
 def test_rpm_missing_binary_is_incomplete():
-    assert rpm_packages(run=raise_file_not_found) == ([], False)
+    assert rpm_packages(run=raise_file_not_found, db_dirs=()) == ([], False)
 
 
 def test_rpm_nonzero_exit_is_incomplete():
@@ -183,6 +188,78 @@ def test_rpm_malformed_package_line_is_incomplete(bad):
             return _result(FILES_OUT.encode())
         return _result(LIST_OUT.encode() + bad)
     assert rpm_packages(run=run) == ([], False)
+
+
+# --- without the rpm program: the package database ----------------------------
+
+def write_db(directory, *packages):
+    (directory / "Packages.db").write_bytes(make_rpmdb(list(packages)))
+
+
+def test_without_rpm_the_database_is_read(tmp_path):
+    write_db(tmp_path, {"name": "libcurl4", "version": "8.22.0", "release": "1.1",
+                        "files": ["/usr/lib64/libcurl.so.4"]})
+    pkgs, ok = rpm_packages(run=raise_file_not_found, db_dirs=(str(tmp_path),))
+    assert ok is True
+    assert pkgs == [{"type": "rpm", "name": "libcurl4", "version": "8.22.0-1.1", "source": "rpmdb",
+                     "files": [os.path.realpath("/usr/lib64/libcurl.so.4")]}]
+
+
+def test_database_gives_the_same_result_as_rpm(tmp_path):
+    # the packages of LIST_OUT / FILES_OUT; "dup 1.0-1" twice, as with two architectures
+    glibc = {"name": "glibc", "version": "2.38", "release": "150600.14.61.1",
+             "files": ["/lib64/libm.so.6", "/lib64/libc.so.6", "/lib64/libc.so.6"]}
+    write_db(tmp_path,
+             {"name": "leer", "version": "1.0", "release": "1"},
+             {"name": "dup", "version": "2.0", "release": "1", "files": ["/usr/share/dup2"]},
+             {"name": "dup", "version": "1.0", "release": "1", "files": ["/usr/share/dup1"]},
+             {"name": "dup", "version": "1.0", "release": "1"},
+             {"name": "gpg-pubkey", "version": "1234abcd", "release": "5678"},
+             glibc)
+    assert rpm_packages(run=raise_file_not_found, db_dirs=(str(tmp_path),)) == rpm_packages(run=fake_rpm)
+
+
+@pytest.mark.parametrize("run", [
+    fake_rpm_exit_1,
+    lambda argv, **kw: _raise(PermissionError("rpm")),  # present, but cannot be started
+    lambda argv, **kw: subprocess.CompletedProcess([], 0, stdout=LIST_OUT.encode(), stderr=b"error: x\n"),
+])
+def test_failing_rpm_does_not_fall_back(tmp_path, run):
+    write_db(tmp_path, {"name": "a", "version": "1", "release": "1", "files": ["/a"]})
+    assert rpm_packages(run=run, db_dirs=(str(tmp_path),)) == ([], False)
+
+
+def test_rpm_vanishing_between_the_calls_does_not_fall_back(tmp_path):
+    write_db(tmp_path, {"name": "a", "version": "1", "release": "1", "files": ["/a"]})
+
+    def run(argv, **kwargs):
+        if argv[-1].startswith("["):
+            raise FileNotFoundError("rpm")
+        return _result(LIST_OUT.encode())
+    assert rpm_packages(run=run, db_dirs=(str(tmp_path),)) == ([], False)
+
+
+def test_damaged_database_is_incomplete(tmp_path):
+    (tmp_path / "Packages.db").write_bytes(b"\0" * 4096)
+    assert rpm_packages(run=raise_file_not_found, db_dirs=(str(tmp_path),)) == ([], False)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_unreadable_database_is_incomplete(tmp_path):
+    write_db(tmp_path, {"name": "a", "version": "1", "release": "1", "files": ["/a"]})
+    (tmp_path / "Packages.db").chmod(0)
+    assert rpm_packages(run=raise_file_not_found, db_dirs=(str(tmp_path),)) == ([], False)
+
+
+def test_database_with_packages_but_no_file_is_incomplete(tmp_path):
+    write_db(tmp_path, {"name": "a", "version": "1", "release": "1"})
+    assert rpm_packages(run=raise_file_not_found, db_dirs=(str(tmp_path),)) == ([], False)
+
+
+def test_database_with_a_relative_file_name_is_incomplete(tmp_path):
+    # as with rpm: such a path would be resolved against the current directory
+    write_db(tmp_path, {"name": "a", "version": "1", "release": "1", "files": ["/a", "lib/b"]})
+    assert rpm_packages(run=raise_file_not_found, db_dirs=(str(tmp_path),)) == ([], False)
 
 
 def make_dist(site, name, version, files):
