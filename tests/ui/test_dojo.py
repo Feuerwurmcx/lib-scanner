@@ -1,4 +1,5 @@
 import socket
+import time
 import traceback
 
 import pytest
@@ -13,7 +14,7 @@ NOTE = "Geprüft in allen Umgebungen.\nStand: heute."
 
 @pytest.fixture(autouse=True)
 def no_proxy(monkeypatch):
-    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
 
 
 @pytest.fixture
@@ -68,13 +69,17 @@ def test_finding(fake):
 
 @pytest.mark.parametrize("kind", ["products", "findings"])
 def test_next_page_on_other_host_is_refused(kind):
-    with FakeDojo(products=[(1, "a"), (2, "b")],
-                  findings=[fake_finding(1), fake_finding(2)],
-                  token=TOKEN, page_size=1) as server:
-        server.next_base = "http://other.example"
+    data = {"products": [(1, "a"), (2, "b")],
+            "findings": [fake_finding(1), fake_finding(2)]}
+    with FakeDojo(token=TOKEN, page_size=1, **data) as other, \
+            FakeDojo(token=TOKEN, page_size=1, **data) as server:
+        # a host that really answers, under another name than the configured one
+        server.next_base = other.url.replace("127.0.0.1", "localhost")
         api = client(server)
-        with pytest.raises(DojoError):
+        with pytest.raises(DojoError) as error:
             api.products() if kind == "products" else api.active_findings(1)
+        assert "anderen Host" in str(error.value)
+        assert other.requests == []
         assert len(server.requests) == 1
 
 
@@ -229,12 +234,84 @@ def test_timeout_and_no_answer_afterwards(fake):
     assert len(posts(fake)) == 1
 
 
-def test_server_error_on_close_is_read_back(fake):
-    fake.status["close"] = 502
+MAY_STILL_HAPPEN = (
+    " Der Kommentar kann trotzdem schon gespeichert sein und das Schließen noch "
+    "wirksam werden. Sieh in DefectDojo nach, bevor du es erneut versuchst.")
+
+
+@pytest.mark.parametrize("status", [500, 502, 504])
+def test_server_error_on_close_is_read_back(fake, status):
+    fake.status["close"] = status
     result = client(fake).close("7", "Behoben", NOTE)
     assert result.ok is False
-    assert "noch aktiv" in result.message and "502" in result.message
-    assert fake.requests[-1] == "GET /api/v2/findings/7/"
+    assert result.message == (
+        "Nicht geschlossen: Das Finding ist noch aktiv. Beim Senden: DefectDojo "
+        "antwortet mit HTTP %d." % status) + MAY_STILL_HAPPEN
+    assert fake.requests == ["POST /api/v2/findings/7/close/", "GET /api/v2/findings/7/"]
+
+
+def test_success_answer_but_still_active_warns(fake):
+    fake.close_ignored = True
+    result = client(fake).close("7", "Behoben", NOTE)
+    assert result.message == (
+        "Nicht geschlossen: Das Finding ist noch aktiv." + MAY_STILL_HAPPEN)
+
+
+def test_redirect_does_not_suggest_a_stored_comment(fake):
+    fake.redirect = {"close"}
+    result = client(fake).close("7", "Behoben", NOTE)
+    assert "Kommentar" not in result.message
+
+
+def test_close_that_trickles_is_given_up(fake):
+    fake.trickle = {"close"}  # about 12 s for the whole answer
+    started = time.monotonic()
+    result = client(fake, timeout=0.5).close("7", "Behoben", NOTE)
+    assert time.monotonic() - started < 3
+    assert result.ok is True, result.message
+    assert "nicht rechtzeitig" in result.message
+    assert len(posts(fake)) == 1
+
+
+@pytest.mark.parametrize("kind", ["products", "findings", "finding"])
+@pytest.mark.parametrize("status", [None, 400])
+def test_trickled_answer_is_given_up(fake, kind, status):
+    fake.trickle = {kind}
+    if status:
+        fake.status[kind] = status
+        fake.error_body = "x" * 200
+    api = client(fake, timeout=0.3)
+    calls = {"products": api.products, "findings": lambda: api.active_findings(1),
+             "finding": lambda: api.finding("7")}
+    started = time.monotonic()
+    with pytest.raises(DojoError):
+        calls[kind]()
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("wire", [
+    b"",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{",
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n{",
+], ids=["no-answer", "short-body", "short-chunk"])
+def test_broken_connection_is_not_called_no_connection(fake, wire):
+    fake.wire["products"] = wire
+    with pytest.raises(DojoError) as error:
+        client(fake).products()
+    assert "Die Verbindung zu DefectDojo ist abgebrochen" in str(error.value)
+    assert "Keine Verbindung" not in str(error.value)
+
+
+@pytest.mark.parametrize("wire", [
+    "garbage %s\r\n\r\n" % TOKEN,
+    "HTTP/1.1 302 Found\r\nLocation: /login/%s/x\r\nContent-Length: 0\r\n\r\n" % TOKEN,
+], ids=["status-line", "location-path"])
+def test_token_echoed_on_the_wire_is_scrubbed(fake, wire):
+    fake.wire["products"] = wire.encode()
+    with pytest.raises(DojoError) as error:
+        client(fake).products()
+    assert "***" in str(error.value)
+    _assert_clean(error.value)
 
 
 def test_forbidden(fake):

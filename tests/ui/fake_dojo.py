@@ -48,6 +48,10 @@ class FakeDojo:
     * ``flags_ignored``: close deactivates but sets neither ``false_p`` nor
       ``out_of_scope``.
     * ``next_base = "http://other.example"``: ``next`` links point there.
+    * ``wire[kind] = b"..."``: these bytes, as they are, are the whole HTTP
+      answer (status line included); then the connection is closed.
+    * ``trickle``: set of kinds whose body is sent one byte every 0.1 s. A
+      close request takes effect first.
     """
 
     def __init__(self, products=((1, "app"),), findings=(), token="test-token",
@@ -63,6 +67,8 @@ class FakeDojo:
         self.status = {}
         self.redirect = set()
         self.raw = {}
+        self.wire = {}
+        self.trickle = set()
         self.error_body = '{"detail": "fake error"}'
         self.stall = None
         self.status_after_close = None
@@ -105,6 +111,8 @@ class _Server(ThreadingHTTPServer):
 
 
 class _Handler(BaseHTTPRequestHandler):
+    kind = None
+
     def log_message(self, *args):
         pass
 
@@ -123,7 +131,15 @@ class _Handler(BaseHTTPRequestHandler):
         if location:
             self.send_header("Location", location)
         self.end_headers()
-        self.wfile.write(body)
+        fake = self.server.fake
+        if self.kind not in fake.trickle:
+            self.wfile.write(body)
+            return
+        for i in range(len(body)):
+            if fake._released.wait(0.1):
+                return
+            self.wfile.write(body[i:i + 1])
+            self.wfile.flush()
 
     def _handle(self, method):
         fake = self.server.fake
@@ -135,8 +151,12 @@ class _Handler(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Token " + fake.token:
             return self._send(401, {"detail": "Invalid token."})
         kind, finding_id = self._route(method, url.path[len(fake.prefix):])
+        self.kind = kind
         if kind is None or not url.path.startswith(fake.prefix):
             return self._send(404, {"detail": "Not found."})
+        if kind in fake.wire:
+            self.close_connection = True
+            return self.wfile.write(fake.wire[kind])
         if kind in fake.redirect:
             return self._send(302, "", location="/login?next=%s&session=abc" % url.path)
         if kind in fake.status:

@@ -5,9 +5,11 @@ close request is sent once and never repeated, and only reading the finding
 back decides whether it is closed. No redirect is followed, and no error text
 contains the token.
 """
+import http.client
 import io
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,6 +26,7 @@ _REASON_FLAGS = {"False Positive": "false_p", "Out of Scope": "out_of_scope"}
 _MAX_BODY = 50 * 1024 * 1024  # a wrong host must not fill the memory
 _MAX_ERROR_BODY = 64 * 1024
 _MAX_ERROR_TEXT = 300
+_CHUNK = 64 * 1024
 
 _NO_ENDPOINT = ("Diese DefectDojo-Version bietet das Schließen über die "
                 "Schnittstelle nicht an.")
@@ -144,8 +147,12 @@ class DojoClient:
         flag = _REASON_FLAGS.get(reason)
         if state.active:
             message = "Nicht geschlossen: Das Finding ist noch aktiv." + sent
-            if failure and failure.status is None:
-                message += (" Der Auftrag kann noch ankommen; sieh in DefectDojo "
+            redirected = failure and failure.status and 300 <= failure.status < 400
+            if not redirected:
+                # DefectDojo saves the note before the finding, and a proxy may
+                # give up (502, 504) while the backend is still working.
+                message += (" Der Kommentar kann trotzdem schon gespeichert sein und "
+                            "das Schließen noch wirksam werden. Sieh in DefectDojo "
                             "nach, bevor du es erneut versuchst.")
             return CloseResult(False, message)
         if flag and not getattr(state, flag):
@@ -200,20 +207,23 @@ class DojoClient:
 
     def _send(self, request: urllib.request.Request) -> bytes:
         post = request.data is not None
+        # The socket timeout limits one operation; a trickling answer needs this.
+        deadline = time.monotonic() + self._timeout
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
-                body = response.read(_MAX_BODY + 1)
+                body = _read(response, _MAX_BODY + 1, deadline)
             if len(body) <= _MAX_BODY:
                 return body
             failure = _RequestFailed("Die Antwort von DefectDojo ist zu groß.", 200)
         except urllib.error.HTTPError as exc:
-            failure = _RequestFailed(self._http_message(exc, post), exc.code)
+            failure = _RequestFailed(self._http_message(exc, post, deadline), exc.code)
             exc.close()
         except Exception as exc:
             failure = _RequestFailed(self._connection_message(exc))
         raise failure  # outside the except blocks, so that nothing is chained
 
-    def _http_message(self, error: urllib.error.HTTPError, post: bool) -> str:
+    def _http_message(self, error: urllib.error.HTTPError, post: bool,
+                      deadline: float) -> str:
         code = error.code
         if 300 <= code < 400:
             return (
@@ -228,7 +238,7 @@ class DojoClient:
                     "und ob er Lese- und Schreibrecht hat." % code)
         if code == 400:
             try:
-                text = error.read(_MAX_ERROR_BODY).decode("utf-8", "replace")
+                text = _read(error, _MAX_ERROR_BODY, deadline).decode("utf-8", "replace")
             except Exception:
                 text = ""
             # Token out first: cutting could otherwise leave a part of it.
@@ -250,11 +260,36 @@ class DojoClient:
         reason = getattr(error, "reason", error)
         if isinstance(reason, TimeoutError):
             return "DefectDojo hat nicht rechtzeitig geantwortet."
-        return "Keine Verbindung zu DefectDojo: %s" % (
+        # urllib wraps what fails while connecting and sending in URLError;
+        # what fails while waiting for or reading the answer comes as it is.
+        if isinstance(error, urllib.error.URLError):
+            what = "Keine Verbindung zu DefectDojo"
+        else:
+            what = "Die Verbindung zu DefectDojo ist abgebrochen"
+        return "%s: %s" % (what,
             self._clean(str(reason))[:_MAX_ERROR_TEXT] or type(reason).__name__)
 
     def _clean(self, text: str) -> str:
         return text.replace(self._token, "***")
+
+
+def _read(response, limit: int, deadline: float) -> bytes:
+    """Up to ``limit`` bytes, piece by piece so that ``deadline`` can be kept."""
+    chunks = []
+    size = 0
+    while size < limit:
+        if time.monotonic() > deadline:
+            raise TimeoutError()
+        chunk = response.read1(min(_CHUNK, limit - size))
+        if not chunk:
+            # read1 does not complain about a body shorter than announced
+            missing = getattr(response, "length", None)
+            if missing:
+                raise http.client.IncompleteRead(b"", missing)
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
 
 
 def _checked_base(base_url: str) -> str:
