@@ -120,8 +120,7 @@ def _runs_page(request, run_form=None, report_form=None, error=""):
             report_form=report_form,
             # a page is reloaded when a job ends; what went wrong must be on it
             last_job=last_job,
-            history_problem=(last_job.message if last_job and last_job.status == Job.DONE
-                             and services.REFRESH_FAILED in last_job.message else ""))
+            history_problem=last_job.refresh_note if last_job else "")
         _add_unfinished_check(product, context)
     return render(request, "ui/laeufe.html", context)
 

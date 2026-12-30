@@ -107,6 +107,9 @@ class Job(models.Model):
     status = models.CharField(max_length=20, choices=STATUSES, default=RUNNING)
     progress = models.TextField(blank=True)
     message = models.TextField(blank=True)
+    # of the refresh of the history: None if this job did none, "" if it worked. Not in
+    # ``message``, which the error of the job replaces.
+    refresh_note = models.TextField(null=True, blank=True)
     started = models.DateTimeField(auto_now_add=True)
     finished = models.DateTimeField(null=True, blank=True)
 

@@ -118,7 +118,7 @@ def test_a_reopened_finding_of_another_reason_says_nothing_about_the_image(clien
 @pytest.mark.django_db
 def test_a_reopened_finding_that_is_inactive_again_is_closed(dojo):
     product = make_product(url=dojo.url)
-    _findings(dojo)
+    _inactive(dojo, 1)
     row = _closure(product, status=Closure.REOPENED)
 
     assert _refresh(dojo, product) == 0
@@ -151,6 +151,140 @@ def test_failed_and_skipped_entries_never_change(dojo, status, active):
     assert not services.has_closures_to_ask(product)
     assert _refresh(dojo, product) == 0
     assert (_now(row).status, row.message, row.checked) == (status, "vorher", None)
+
+
+# --- missing from the list of active findings ---------------------------------------
+
+def _elsewhere(dojo, *numbers):
+    """Findings that are open, but not in the list of the product."""
+    for number in numbers:
+        dojo.findings[number] = fake_finding(number, TITLE % number, product=7)
+
+
+def _single_reads(dojo):
+    return [r for r in dojo.requests if re.search(r"/findings/\d+/", r)]
+
+
+@pytest.mark.django_db
+def test_a_reopened_finding_missing_from_the_list_but_active_stays(dojo):
+    product = make_product(url=dojo.url)
+    _elsewhere(dojo, 1)
+    row = _closure(product, status=Closure.REOPENED, message="Geschlossen als Behoben.")
+
+    _refresh(dojo, product)
+
+    assert (_now(row).status, row.message) == (Closure.REOPENED, "Geschlossen als Behoben.")
+    assert row.checked is not None and _single_reads(dojo) == ["GET /api/v2/findings/1/"]
+
+
+@pytest.mark.django_db
+def test_a_reopened_finding_that_cannot_be_found_stays_with_the_reason(dojo):
+    product = make_product(url=dojo.url)
+    _findings(dojo)
+    row = _closure(product, status=Closure.REOPENED)
+
+    _refresh(dojo, product)
+
+    assert _now(row).status == Closure.REOPENED
+    assert "ließ sich nicht lesen" in row.message and "404" in row.message
+    _inactive(dojo, 1)  # it can be read again
+    _refresh(dojo, product)
+    assert (_now(row).status, row.message) == (Closure.CLOSED, "")
+
+
+@pytest.mark.django_db
+def test_an_empty_list_does_not_close_or_confirm_anything(dojo):
+    product = make_product(url=dojo.url)
+    _elsewhere(dojo, 1, 2, 3, 4)
+    reopened = [_closure(product, n, status=Closure.REOPENED) for n in (1, 2)]
+    closed = [_closure(product, n) for n in (3, 4)]
+
+    assert _refresh(dojo, product) == 0
+
+    assert [_now(r).status for r in reopened] == [Closure.REOPENED] * 2
+    assert [(_now(r).status, r.checked) for r in closed] == [(Closure.CLOSED, None)] * 2
+    assert len(_single_reads(dojo)) == 2
+
+
+@pytest.mark.django_db
+def test_a_closed_finding_missing_from_a_list_with_others_was_asked_about(dojo):
+    product = make_product(url=dojo.url)
+    _findings(dojo, 2)
+    row = _closure(product)
+
+    _refresh(dojo, product)
+
+    assert _now(row).status == Closure.CLOSED and row.checked is not None
+    assert not _single_reads(dojo)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("listed", [True, False])
+def test_an_older_entry_is_not_left_closed_when_the_sent_one_finds_it_active(dojo, listed):
+    product = make_product(url=dojo.url)
+    _findings(dojo, *[1] if listed else [])
+    if not listed:
+        _elsewhere(dojo, 1)
+    older = _closure(product)
+    sent = _closure(product, status=Closure.SENT, age=60)
+
+    assert _refresh(dojo, product) == 1
+
+    assert (_now(sent).status, _now(older).status) == (Closure.FAILED, Closure.REOPENED)
+    assert len(_single_reads(dojo)) == 1
+
+
+@pytest.mark.django_db
+def test_what_the_list_says_is_stored_although_the_token_is_refused_later(dojo):
+    product = make_product(url=dojo.url)
+    _findings(dojo, 1, 2)
+    listed = _closure(product, 1)
+    _closure(product, 2, status=Closure.SENT, age=60)
+    dojo.status["finding"] = 401
+
+    with pytest.raises(DojoError):
+        _refresh(dojo, product)
+
+    assert _now(listed).status == Closure.REOPENED and listed.checked is not None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("failure", ["no answer", 504])
+def test_the_single_reads_stop_when_defectdojo_does_not_answer(dojo, failure):
+    product = make_product(url=dojo.url)
+    _findings(dojo, 9)
+    _elsewhere(dojo, 1, 2, 3)
+    rows = [_closure(product, n, status=Closure.SENT, age=60) for n in (1, 2)]
+    rows.append(_closure(product, 3, status=Closure.REOPENED))
+    listed = _closure(product, 9)
+    if failure == 504:
+        dojo.status["finding"] = 504
+    else:
+        dojo.wire["finding"] = b""
+
+    with pytest.raises(DojoError) as error:
+        _refresh(dojo, product)
+
+    assert "2 Findings wurden nicht nachgefragt" in str(error.value)
+    assert len(_single_reads(dojo)) == 1
+    assert "ließ sich nicht lesen" in _now(rows[0]).message
+    assert [(_now(r).status, r.message, r.checked) for r in rows[1:]] == [
+        (Closure.SENT, "", None), (Closure.REOPENED, "", None)]
+    assert _now(listed).status == Closure.REOPENED
+
+
+@pytest.mark.django_db
+def test_the_single_reads_are_counted(dojo):
+    product = make_product(url=dojo.url)
+    _elsewhere(dojo, 1, 2)
+    _closure(product, 1, status=Closure.SENT, age=60)
+    _closure(product, 2, status=Closure.REOPENED)
+    seen = []
+    client = clients.dojo_client(dojo.url)
+
+    services.refresh_closures(product, [], client, seen.append)
+
+    assert seen == ["Stand 1 von 2", "Stand 2 von 2"]
 
 
 # --- sent with an unknown result --------------------------------------------------
@@ -290,8 +424,8 @@ def test_a_report_is_made_although_the_refresh_fails(job_db, client, kubectl, do
     _report(client, run)
 
     job = Job.objects.get(kind="bericht")
-    assert job.status == Job.DONE and Report.objects.count() == 1
-    assert "Stand der geschlossenen Findings" in job.message and "HTTP 401" in job.message
+    assert job.status == Job.DONE and Report.objects.count() == 1 and job.message == ""
+    assert services.REFRESH_FAILED in job.refresh_note and "HTTP 401" in job.refresh_note
     assert _now(row).status == Closure.SENT
     _env(product, "prod")  # added later: nothing about the check is missing
     for path in (PAGE, "/laeufe/", "/findings/"):
@@ -314,8 +448,58 @@ def test_an_unexpected_failure_of_the_refresh_keeps_the_report(job_db, client, k
 
     job = Job.objects.get(kind="bericht")
     assert job.status == Job.DONE and Report.objects.count() == 1
-    assert jobs.UNEXPECTED in job.message and "interna" not in job.message
+    assert jobs.UNEXPECTED in job.refresh_note and "interna" not in job.refresh_note
     assert "interna" in capsys.readouterr().err
+
+
+def _break_the_report(monkeypatch):
+    def broken(*args):
+        raise ValueError("Bewertung kaputt")
+
+    monkeypatch.setattr(services, "report_of", broken)
+
+
+def test_a_failed_refresh_stays_visible_when_the_report_fails_later(job_db, client, kubectl,
+                                                                    dojo, monkeypatch):
+    product, target = _setup(dojo)
+    _closure(product, status=Closure.SENT, age=60)
+    run = _valid_run(client, target)
+    dojo.status["finding"] = 401
+    _break_the_report(monkeypatch)
+
+    _report(client, run)
+
+    assert Job.objects.get(kind="bericht").status == Job.FAILED
+    for path in (PAGE, "/laeufe/"):
+        page = client.get(path).content.decode()
+        assert services.REFRESH_FAILED in page and "HTTP 401" in page
+    assert "Bewertung kaputt" in client.get("/laeufe/").content.decode()
+
+
+def test_a_later_refresh_ends_the_notice_also_if_its_report_fails(job_db, client, kubectl,
+                                                                  dojo, monkeypatch):
+    product, target = _setup(dojo)
+    _closure(product)
+    run = _valid_run(client, target)
+    _job(product, "verlauf", Job.FAILED, refresh_note=services.REFRESH_FAILED + ": alt")
+    assert "alt" in _text(client)
+    _break_the_report(monkeypatch)
+
+    _report(client, run)
+
+    assert Job.objects.get(kind="bericht").status == Job.FAILED
+    assert services.REFRESH_FAILED not in _text(client)
+
+
+def test_a_report_that_fails_before_the_refresh_keeps_the_notice(job_db, client, kubectl, dojo):
+    product, target = _setup(dojo)
+    run = _valid_run(client, target)
+    _job(product, "verlauf", Job.FAILED, refresh_note=services.REFRESH_FAILED + ": alt")
+    dojo.status["findings"] = 500
+
+    _report(client, run)
+
+    assert "alt" in _text(client)
 
 
 # --- the button ---------------------------------------------------------------------
@@ -347,7 +531,7 @@ def test_a_failed_refresh_is_on_the_page(job_db, client, dojo):
     _press(client, product)
 
     page = _text(client)
-    assert "Der Stand ließ sich nicht aktualisieren." in page and "HTTP 401" in page
+    assert services.REFRESH_FAILED in page and "HTTP 401" in page
 
 
 @pytest.mark.django_db

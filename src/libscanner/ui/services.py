@@ -4,9 +4,10 @@ import json
 import os
 import time
 import urllib.parse
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any, Callable, Collection, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from django.conf import settings
 from django.db import Error as DatabaseError
@@ -219,18 +220,12 @@ def _refresh_for_report(job: Job, product: Product, active: Sequence[Finding],
                         client: DojoClient) -> None:
     """A history that cannot be refreshed does not cost the report."""
     try:
-        jobs.report_progress(job, "Frage den Stand der geschlossenen Findings ab")
-        refresh_closures(product, active, client)
-    except Exception as exc:
-        known = isinstance(exc, jobs.KNOWN_ERRORS + (DatabaseError,))
-        if not known:
-            jobs.print_traceback()
-        _note(job, "%s: %s" % (REFRESH_FAILED, str(exc) if known else jobs.UNEXPECTED))
-
-
-def _note(job: Job, text: str) -> None:
-    """Something the job could not do; saved with its end, see jobs.start."""
-    job.message = clients.scrub(" ".join(p for p in (job.message, text) if p))
+        with _noting_refresh(job):
+            jobs.report_progress(job, "Frage den Stand der geschlossenen Findings ab")
+            refresh_closures(product, active, client,
+                             lambda text: jobs.report_progress(job, text))
+    except Exception:
+        pass  # noted
 
 
 def start_report(run: Run, tag: str, coverage: float, image_digest: Optional[str]) -> Job:
@@ -344,7 +339,7 @@ def _check_after_report(job: Job) -> None:
                 lost = True
         if lost:
             # nothing else would show it; saved with the end of the job
-            _note(job, "%s: %s" % (_CHECK_LOST, exc))
+            job.message = clients.scrub("%s: %s" % (_CHECK_LOST, exc))
 
 
 def start_check(product: Product) -> Job:
@@ -866,42 +861,130 @@ def has_closures_to_ask(product: Product) -> bool:
     return product.closures.filter(status__in=_ASKABLE).exists()
 
 
-def refresh_closures(product: Product, active: Sequence[Finding], client: DojoClient) -> int:
+def refresh_closures(product: Product, active: Sequence[Finding], client: DojoClient,
+                     progress: Optional[Callable[[str], None]] = None) -> int:
     """Bring the history up to date; returns how many findings are newly reopened.
 
     ``active`` are all active findings of the product. Only the newest askable
-    entry of a finding changes. Reads only; raises DojoError if the token is
-    refused.
+    entry of a finding changes. That a finding is missing from the list does not
+    say that it is closed (deleted, moved, or the token sees less), so a change
+    to "closed" needs the finding itself. Reads only; raises DojoError if the
+    token is refused or DefectDojo stops answering, after what the list says is
+    stored.
     """
     open_ids = {finding.id for finding in active}
     newest = _newest_askable(product).values("newest")  # a subquery, however many
-    reopened = 0
-    sent = []
-    now = timezone.now()
-    with transaction.atomic():
-        for row in product.closures.filter(pk__in=newest).order_by("pk"):
-            if row.status == Closure.SENT:
-                sent.append(row)
-                continue
-            status = Closure.REOPENED if row.finding_id in open_ids else Closure.CLOSED
-            reopened += status == Closure.REOPENED and row.status == Closure.CLOSED
-            Closure.objects.filter(pk=row.pk).update(status=status, checked=now)
-    # one by one: the list does not say whether the closing carried out what was asked
+    rows = list(product.closures.filter(pk__in=newest).order_by("pk"))
+    sent = [r for r in rows if r.status == Closure.SENT]
+    missing = [r for r in rows
+               if r.status == Closure.REOPENED and r.finding_id not in open_ids]
+    reads = _SingleReads(client, len(sent) + len(missing), progress)
+    # first: a sent entry that failed leaves an older one as the newest of its finding
     for row in sent:
-        _resolve(row, client)
+        _resolve(row, reads)
+
+    reopened = 0
+    now = timezone.now()
+    missing = []
+    with transaction.atomic():
+        newest = _newest_askable(product).values("newest")
+        for row in (product.closures.filter(pk__in=newest)
+                    .exclude(pk__in=[r.pk for r in sent]).order_by("pk")):
+            # what was just read of the finding itself counts more than the list
+            is_open = reads.active.get(row.finding_id, row.finding_id in open_ids or None)
+            changes = {}  # type: Dict[str, Any]
+            if is_open:
+                reopened += row.status == Closure.CLOSED
+                changes = {"status": Closure.REOPENED, "checked": now,
+                           "message": _without_read_error(row.message)}
+            elif is_open is False:
+                changes = {"status": Closure.CLOSED, "checked": now}
+            elif row.status == Closure.REOPENED:
+                missing.append(row)
+            elif open_ids:  # an empty list says nothing about a finding
+                changes = {"checked": now}
+            if changes:
+                Closure.objects.filter(pk=row.pk).update(**changes)
+    for row in missing:
+        _reread(row, reads)
+    reads.finish()
     return reopened
 
 
-def _resolve(row: Closure, client: DojoClient) -> None:
+class _SingleReads:
+    """Reads findings one by one until that becomes pointless."""
+
+    def __init__(self, client: DojoClient, total: int,
+                 progress: Optional[Callable[[str], None]]) -> None:
+        self._client, self._total, self._progress = client, total, progress
+        self._number = 0
+        self._stopped = None  # type: Optional[DojoError]
+        self._left = 0
+        self.active = {}  # type: Dict[str, bool]  # by finding id, of those read
+
+    def read(self, finding_id: str) -> Optional[DojoFinding]:
+        """None if it was not asked for; raises DojoError if it cannot be read."""
+        self._number += 1
+        if self._stopped:
+            self._left += 1
+            return None
+        if self._progress:
+            self._progress("Stand %d von %d" % (self._number, self._total))
+        try:
+            state = self._client.finding(finding_id)
+        except DojoError as exc:
+            if exc.status == 401 or exc.no_answer:
+                self._stopped = exc
+            if exc.status == 401:
+                return None
+            raise
+        self.active[finding_id] = state.active
+        return state
+
+    def finish(self) -> None:
+        """Raises if the token was refused or findings were not asked for."""
+        if self._stopped is None:
+            return
+        if self._stopped.status == 401:
+            raise self._stopped
+        if self._left:
+            raise DojoError("%s %s nicht nachgefragt." % (
+                self._stopped, "1 Finding wurde" if self._left == 1
+                else "%d Findings wurden" % self._left))
+
+
+def _without_read_error(message: str) -> str:
+    return "" if message.startswith(_NOT_READ) else message
+
+
+def _update(row: Closure, status: str, message: str) -> None:
+    """The result of a single read; ``checked`` is the time of the question."""
+    Closure.objects.filter(pk=row.pk).update(status=status, message=clients.scrub(message),
+                                             checked=timezone.now())
+
+
+def _reread(row: Closure, reads: _SingleReads) -> None:
+    """A reopened finding that the list of active ones does not have."""
+    try:
+        state = reads.read(row.finding_id)
+    except DojoError as exc:
+        _update(row, row.status, "%s %s" % (_NOT_READ, exc))
+        return
+    if state is not None:
+        _update(row, row.status if state.active else Closure.CLOSED,
+                _without_read_error(row.message))
+
+
+def _resolve(row: Closure, reads: _SingleReads) -> None:
     """What became of a finding that was sent with an unknown result."""
     status, message = Closure.SENT, row.message
     try:
-        state = client.finding(row.finding_id)
+        state = reads.read(row.finding_id)
     except DojoError as exc:
-        if exc.status == 401:
-            raise
         message = "%s %s" % (_NOT_READ, exc)
     else:
+        if state is None:
+            return
         age = timezone.now() - row.created
         if not state.active and state.marked_as(row.reason):
             status = Closure.CLOSED
@@ -919,18 +1002,37 @@ def _resolve(row: Closure, client: DojoClient) -> None:
             message = ("Das Schließen ist nicht wirksam geworden: Das Finding ist noch aktiv. "
                        "Der Kommentar kann trotzdem schon gespeichert sein. Sieh in DefectDojo "
                        "nach, bevor du es erneut versuchst.")
-    Closure.objects.filter(pk=row.pk).update(status=status, message=clients.scrub(message),
-                                             checked=timezone.now())
+    _update(row, status, message)
+
+
+@contextmanager
+def _noting_refresh(job: Job) -> Iterator[None]:
+    """Stores on the job whether the refresh made inside worked."""
+    def note(text: str) -> None:
+        Job.objects.filter(pk=job.pk).update(refresh_note=clients.scrub(text))
+
+    note("%s: Der Vorgang wurde unterbrochen." % REFRESH_FAILED)  # stays if cut off
+    try:
+        yield
+    except Exception as exc:
+        known = isinstance(exc, jobs.KNOWN_ERRORS + (DatabaseError,))
+        if not known:
+            jobs.print_traceback()
+        note("%s: %s" % (REFRESH_FAILED, str(exc) if known else jobs.UNEXPECTED))
+        raise
+    note("")
 
 
 def _refresh(job: Job) -> None:
     product = job.product
-    jobs.report_progress(job, "Lese die aktiven Findings")
-    client = clients.dojo_client(product.dojo_url)
-    active = client.active_findings(product.dojo_id)
-    store_tags(product, active)
-    jobs.report_progress(job, "Frage den Stand der geschlossenen Findings ab")
-    refresh_closures(product, active, client)
+    with _noting_refresh(job):
+        jobs.report_progress(job, "Lese die aktiven Findings")
+        client = clients.dojo_client(product.dojo_url)
+        active = client.active_findings(product.dojo_id)
+        store_tags(product, active)
+        jobs.report_progress(job, "Frage den Stand der geschlossenen Findings ab")
+        refresh_closures(product, active, client,
+                         lambda text: jobs.report_progress(job, text))
 
 
 def start_refresh(product: Product) -> Job:
@@ -939,14 +1041,10 @@ def start_refresh(product: Product) -> Job:
 
 
 def refresh_problem(product: Product) -> str:
-    """Why the last attempt to refresh failed; "" if it did not."""
-    job = (product.jobs.filter(Q(kind="verlauf") | Q(kind="bericht", status=Job.DONE))
-           .exclude(status=Job.RUNNING).order_by("-pk").first())
-    if job is None:
-        return ""
-    if job.kind == "verlauf" and job.status != Job.DONE:
-        return "Der Stand ließ sich nicht aktualisieren. %s" % job.message
-    return job.message if REFRESH_FAILED in job.message else ""
+    """Why the latest refresh failed; "" if it did not."""
+    job = (product.jobs.filter(refresh_note__isnull=False).exclude(status=Job.RUNNING)
+           .order_by("-pk").first())
+    return job.refresh_note if job else ""
 
 
 @dataclass

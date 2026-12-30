@@ -36,6 +36,7 @@ class DojoError(Exception):
     """DefectDojo could not be asked; the text is German and without the token."""
 
     status = None  # type: Optional[int]  # of the HTTP answer, if that is what failed
+    no_answer = False  # no connection, or no answer in time: asking again costs the same
 
 
 class _RequestFailed(DojoError):
@@ -46,6 +47,7 @@ class _RequestFailed(DojoError):
         super().__init__(message)
         self.status = status
         self.connected = connected
+        self.no_answer = status in (None, 504)
 
 
 @dataclass(frozen=True)
