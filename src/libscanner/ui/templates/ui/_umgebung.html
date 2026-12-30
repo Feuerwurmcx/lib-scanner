@@ -1,5 +1,5 @@
 {% comment %}The fields of one environment. Needs form, targets, contexts.{% endcomment %}
-{% if form.non_field_errors or targets.non_form_errors %}<p class="error">{{ form.non_field_errors|join:" " }} {{ targets.non_form_errors|join:" " }}</p>{% endif %}
+{% if form.non_field_errors or targets.non_form_errors %}<p class="error">{{ form.non_field_errors|join:" " }} {{ targets.non_form_errors|join:" " }}{% if form.non_field_errors %} <a href="{% url 'einstellungen' %}">Einstellungen neu öffnen</a>{% endif %}</p>{% endif %}
 {{ targets.management_form }}
 <div class="scroll"><table class="targets">
   <thead><tr><th>Kontext</th><th>Namespace</th><th>Selektor</th><th>Entfernen</th></tr></thead>

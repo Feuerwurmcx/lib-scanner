@@ -2,6 +2,94 @@
 {% block title %}Läufe{% endblock %}
 {% block content %}
 <h1>Läufe</h1>
-<p class="lead">Ausrollen und Tests passieren vorher. Hier sammelst du ein und wertest aus.</p>
-<div class="card empty">Noch keine Läufe.</div>
+<p class="lead">Ein Lauf sammelt nur ein: Das Mess-Kit ausrollen und die Tests laufen lassen musst du vorher.</p>
+{% include "ui/_job.html" %}
+{% if error %}<div class="card pad error" role="alert">{{ error }}</div>{% endif %}
+{% if last_job.status == "fehler" or last_job.status == "abgebrochen" %}<div class="card pad error" role="alert">
+  <strong>{% if last_job.kind == "bericht" %}Der letzte Bericht ist nicht entstanden.{% else %}Der letzte Lauf ist fehlgeschlagen.{% endif %}</strong>
+  <p class="message">{{ last_job.message }}</p>
+</div>{% endif %}
+
+{% if not product %}
+<div class="card empty">Wähle zuerst in den <a href="{% url 'einstellungen' %}">Einstellungen</a> ein Produkt.</div>
+{% else %}
+<div class="forms">
+  {% if targets %}
+  <form class="card" method="post" action="{% url 'lauf_neu' %}">{% csrf_token %}
+    <h2>Neuer Lauf</h2><p>Holt die Messung aus den laufenden Pods.</p>
+    {% with chosen=run_form.target.value|default_if_none:''|stringformat:"s" %}
+    <label>Umgebung <select name="target" data-prefill>
+      <option value="">bitte wählen</option>{% for target, selector, container in targets %}
+      <option value="{{ target.pk }}" data-selector="{{ selector }}" data-container="{{ container }}"{% if target.pk|stringformat:"s" == chosen %} selected{% endif %}>{{ target.environment.tag }}: {{ target.context }} / {{ target.namespace }}</option>{% endfor %}
+    </select></label>
+    {% endwith %}
+    {% if run_form.target.errors %}<p class="error">{{ run_form.target.errors|join:" " }}</p>{% endif %}
+    <label>Selektor <input type="text" name="selector" value="{{ run_form.selector.value|default_if_none:'' }}" required></label>
+    {% if run_form.selector.errors %}<p class="error">{{ run_form.selector.errors|join:" " }}</p>{% endif %}
+    <label>Container <input type="text" name="container" value="{{ run_form.container.value|default_if_none:'' }}" required></label>
+    {% if run_form.container.errors %}<p class="error">{{ run_form.container.errors|join:" " }}</p>{% endif %}
+    <button class="btn">Lauf starten</button>
+  </form>
+  {% else %}
+  <div class="card"><h2>Neuer Lauf</h2>
+    <p>Leg zuerst eine Umgebung an, in den <a href="{% url 'einstellungen' %}">Einstellungen</a>.</p></div>
+  {% endif %}
+  {% if valid_runs %}
+  <form class="card" method="post" action="{% url 'bericht_neu' %}">{% csrf_token %}
+    <h2>Bericht erstellen</h2><p>Holt die Findings aus DefectDojo und bewertet sie.</p>
+    {% with chosen=report_form.run.value|default_if_none:''|stringformat:"s" %}
+    <label>Lauf <select name="run" data-prefill>{% for run in valid_runs %}
+      <option value="{{ run.pk }}" data-tag="{{ run.environment_tag }}"{% if run.pk|stringformat:"s" == chosen %} selected{% endif %}>Lauf {{ run.pk }}, {{ run.environment_tag }}, {{ run.created|date:"d.m.Y H:i" }}</option>{% endfor %}
+    </select></label>
+    {% endwith %}
+    {% if report_form.run.errors %}<p class="error">{{ report_form.run.errors|join:" " }}</p>{% endif %}
+    <label>Findings mit Tag <input type="text" name="tag" value="{{ report_form.tag.value|default_if_none:'' }}" required></label>
+    {% if report_form.tag.errors %}<p class="error">{{ report_form.tag.errors|join:" " }}</p>{% endif %}
+    <label>Testabdeckung % <input type="text" name="coverage" value="{{ report_form.coverage.value|default_if_none:'' }}" inputmode="decimal" required></label>
+    {% if report_form.coverage.errors %}<p class="error">{{ report_form.coverage.errors|join:" " }}</p>{% endif %}
+    <label>Image-Digest <input type="text" name="image_digest" value="{{ report_form.image_digest.value|default_if_none:'' }}" placeholder="optional" aria-describedby="digest-hint"></label>
+    <p class="hint" id="digest-hint">nur nötig, wenn die Pods verschiedene Images haben</p>
+    {% if report_form.image_digest.errors %}<p class="error">{{ report_form.image_digest.errors|join:" " }}</p>{% endif %}
+    <button class="btn">Bericht erstellen</button>
+  </form>
+  {% else %}
+  <div class="card"><h2>Bericht erstellen</h2><p>Dafür braucht es einen gültigen Lauf.</p>
+    {% if report_form.run.errors %}<p class="error">{{ report_form.run.errors|join:" " }}</p>{% endif %}</div>
+  {% endif %}
+</div>
+
+{% if runs %}
+<div class="card scroll"><table class="runs">
+  <thead><tr><th>Nr.</th><th>Umgebung</th><th>Pods</th><th>Status</th><th>Berichte</th></tr></thead>
+  <tbody>{% for run in runs %}
+    <tr>
+      <td>{{ run.pk }}</td>
+      <td><strong>{{ run.environment_tag }}</strong>
+        <div class="dim small">{{ run.created|date:"d.m.Y H:i" }}</div>
+        <dl class="small"><dt>Kontext</dt><dd>{{ run.context }}</dd><dt>Namespace</dt><dd>{{ run.namespace }}</dd><dt>Selektor</dt><dd>{{ run.selector }}</dd><dt>Container</dt><dd>{{ run.container }}</dd></dl></td>
+      <td class="small">{% for pod in run.pods %}<div class="mono">{{ pod }}</div>{% empty %}<span class="dim">–</span>{% endfor %}</td>
+      <td class="state">
+        {% if run.status == "gueltig" %}<span class="st ok">✓ gültig</span>
+        {% elif run.status == "ungueltig" %}<span class="st bad">✗ ungültig</span>
+        {% elif run.status == "fehler" %}<span class="st bad">✗ fehlgeschlagen</span>
+        {% elif run.status == "abgebrochen" %}<span class="st unk">abgebrochen</span>
+        {% else %}<span class="st unk">läuft</span> <span class="dim">{{ run.job.progress }}</span>{% endif %}
+        {% if run.status == "fehler" or run.status == "abgebrochen" %}<p class="message">{{ run.job.message }}</p>{% endif %}
+        {% if run.problems %}<ul>{% for problem in run.problems %}<li>{{ problem }}</li>{% endfor %}</ul>{% endif %}
+        {% if run.digests|length > 1 %}<p class="warn">Verschiedene Images. Für den Bericht einen Digest angeben:</p>{% for digest in run.digests %}<div class="mono digest">{{ digest }}</div>{% endfor %}{% endif %}
+      </td>
+      <td>{% for report, verdicts in run.shown_reports %}
+        <div class="report">
+          <a href="{% url 'findings' %}?bericht={{ report.pk }}">{{ report.created|date:"d.m.Y H:i" }}</a>
+          <div class="dim small">Tag {{ report.tag }}, Abdeckung {{ report.coverage }} %{% if report.data.kopf.coverage_warnung %} <span class="st unk">unter der Schwelle</span>{% endif %}</div>
+          {% if run.digests|length > 1 %}<div class="mono digest">{{ report.data.kopf.image_digest }}</div>{% endif %}
+          {% for key, name, count in verdicts %}<span class="count v-{{ key }}">{{ name }} <b>{{ count }}</b></span>{% empty %}<span class="dim small">Kein Finding mit diesem Tag.</span>{% endfor %}
+        </div>
+        {% empty %}<span class="dim">{% if run.status == "gueltig" or run.status == "laeuft" %}noch keiner{% else %}nicht möglich{% endif %}</span>{% endfor %}
+      </td>
+    </tr>{% endfor %}
+  </tbody>
+</table></div>
+{% else %}<div class="card empty">Noch keine Läufe.</div>{% endif %}
+{% endif %}
 {% endblock %}

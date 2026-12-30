@@ -5,8 +5,11 @@ import json
 import os
 from typing import Dict, List, Sequence, Tuple
 
+from libscanner.findings import Finding, filter_by_tags
 from libscanner.rundir import IDENT_MARKER, Run
-from libscanner.verdict import VERDICTS, Judged
+from libscanner.verdict import VERDICTS, Judged, judge
+
+DEFAULT_THRESHOLD = 80.0  # of the test coverage, in percent
 
 CSV_COLUMNS = ("urteil", "severity", "finding_id", "vuln_id", "type", "name", "version",
                "epss", "beleg_guete", "beleg", "hinweis", "tags")
@@ -94,6 +97,14 @@ def build_report(run: Run, judged: List[Judged], coverage: float, threshold: flo
         "findings": [_finding_entry(j) for j in judged],
         "kandidaten": _candidates(judged),
     }
+
+
+def report_of(run: Run, findings: List[Finding], coverage: float, threshold: float,
+              tags: Sequence[str]) -> dict:
+    """The report on the findings that carry all ``tags``."""
+    kept, dropped = filter_by_tags(findings, tags)
+    judged = judge(kept, run.inventory, run.events)
+    return build_report(run, judged, coverage, threshold, tags, dropped)
 
 
 def _safe_cell(value: str) -> str:

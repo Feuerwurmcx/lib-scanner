@@ -1,3 +1,12 @@
+// A choice that carries data-* attributes fills the fields of those names.
+for (const select of document.querySelectorAll("select[data-prefill]")) {
+  select.addEventListener("change", () => {
+    for (const [name, value] of Object.entries(select.selectedOptions[0].dataset)) {
+      select.form.elements[name].value = value;
+    }
+  });
+}
+
 // Asks a running job for its state every two seconds. Once it is over the page is
 // reloaded, unless a form field was changed: then a link offers that instead.
 

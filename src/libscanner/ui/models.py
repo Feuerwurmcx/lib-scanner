@@ -135,13 +135,17 @@ class Run(models.Model):
 
     product = models.ForeignKey(Product, models.PROTECT, related_name="runs")
     job = models.ForeignKey(Job, models.SET_NULL, null=True, blank=True, related_name="runs")
+    # copied from the target: an environment that changes later does not change a run
     environment_tag = models.TextField()
+    context = models.TextField(blank=True)
+    namespace = models.TextField(blank=True)
     selector = models.TextField(blank=True)
     container = models.TextField(blank=True)
-    directory = models.TextField(blank=True)
+    directory = models.TextField(blank=True)  # relative to UI_DATA_DIR
     status = models.CharField(max_length=20, choices=STATUSES, default=RUNNING)
     problems = models.JSONField(default=list, blank=True)
     pods = models.JSONField(default=list, blank=True)
+    digests = models.JSONField(default=list, blank=True)  # of the images of the pods
     created = models.DateTimeField(auto_now_add=True)
 
     class Meta:

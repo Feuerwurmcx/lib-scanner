@@ -1,10 +1,11 @@
-"""The forms of the settings page and what may be entered in them.
+"""The forms of the pages and what may be entered in them.
 
 Context, namespace, selector and container end up as arguments of ``kubectl``:
 nothing may look like an option.
 """
 import re
 import unicodedata
+from typing import Optional
 
 from django import forms
 
@@ -120,3 +121,80 @@ class PlainTagForm(forms.Form):
         tag = self.cleaned_data["tag"]
         _check_printable(tag, "Tag")
         return tag
+
+
+_GONE_TARGET = "Diese Umgebung gibt es so nicht mehr. Wähle sie noch einmal."
+
+
+class RunForm(forms.Form):
+    """A new run. Context and namespace come from the database, by the target's id."""
+
+    target = forms.ChoiceField(error_messages={"required": "Wähle eine Umgebung.",
+                                               "invalid_choice": _GONE_TARGET})
+    selector = forms.CharField(error_messages={"required": "Selektor fehlt."})
+    container = forms.CharField(error_messages={"required": "Container fehlt."})
+
+    def __init__(self, *args, targets=(), **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._targets = {str(t.pk): t for t in targets}
+        self.fields["target"].choices = [(pk, pk) for pk in self._targets]
+
+    def clean_target(self):
+        return self._targets[self.cleaned_data["target"]]
+
+    def clean_selector(self) -> str:
+        return _check_argument(self.cleaned_data["selector"], "Selektor")
+
+    def clean_container(self) -> str:
+        return _check_argument(self.cleaned_data["container"], "Container")
+
+
+class ReportForm(forms.Form):
+    """A report of one of the valid runs that are handed in."""
+
+    run = forms.ChoiceField(error_messages={"required": "Wähle einen gültigen Lauf.",
+                                            "invalid_choice": "Wähle einen gültigen Lauf."})
+    tag = forms.CharField(strip=False, error_messages={"required": "Tag fehlt."})
+    coverage = forms.CharField(error_messages={"required": "Testabdeckung fehlt."})
+    image_digest = forms.CharField(required=False)
+
+    def __init__(self, *args, runs=(), known_tags=(), **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._runs = {str(r.pk): r for r in runs}
+        self._known_tags = known_tags
+        self.fields["run"].choices = [(pk, pk) for pk in self._runs]
+
+    def clean_run(self):
+        return self._runs[self.cleaned_data["run"]]
+
+    def clean_tag(self) -> str:
+        tag = self.cleaned_data["tag"]
+        _check_printable(tag, "Tag")
+        # as for environments: only what was typed by hand is trimmed
+        if tag not in self._known_tags:
+            tag = tag.strip()
+        if not tag:
+            raise forms.ValidationError("Tag fehlt.")
+        return tag
+
+    def clean_coverage(self) -> float:
+        text = self.cleaned_data["coverage"]
+        if re.fullmatch(r"[0-9]+([.,][0-9]+)?", text):
+            value = float(text.replace(",", "."))
+            if value <= 100:
+                return value
+        raise forms.ValidationError("Die Testabdeckung muss eine Zahl von 0 bis 100 sein.")
+
+    def clean_image_digest(self) -> Optional[str]:
+        digest = self.cleaned_data["image_digest"]
+        _check_printable(digest, "Image-Digest")
+        return digest or None
+
+    def clean(self) -> dict:
+        data = super().clean()
+        run = data.get("run")
+        if run and len(run.digests) > 1 and "image_digest" in data and not data["image_digest"]:
+            self.add_error("image_digest", "Die Pods dieses Laufs haben verschiedene Images. "
+                                           "Trag den Digest ein, für den der Bericht gelten "
+                                           "soll.")
+        return data

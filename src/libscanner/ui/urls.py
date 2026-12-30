@@ -6,6 +6,8 @@ from libscanner.ui import views
 urlpatterns = [
     path("", RedirectView.as_view(pattern_name="laeufe")),
     path("laeufe/", views.laeufe, name="laeufe"),
+    path("laeufe/neu/", views.new_run, name="lauf_neu"),
+    path("laeufe/bericht/", views.new_report, name="bericht_neu"),
     path("findings/", views.findings, name="findings"),
     path("verlauf/", views.verlauf, name="verlauf"),
     path("einstellungen/", views.einstellungen, name="einstellungen"),

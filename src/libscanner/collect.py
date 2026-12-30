@@ -102,11 +102,13 @@ def _collect_pod(kc: Kubectl, namespace: str, container: str, meta: dict) -> Tup
 
 def collect(namespace: str, selector: str, container: str, out_dir: str,
             kubectl: Sequence[str] = ("kubectl",),
-            runner: Optional[Callable] = None, context: Optional[str] = None) -> List[str]:
+            runner: Optional[Callable] = None, context: Optional[str] = None,
+            progress: Optional[Callable[[int, int, str], None]] = None) -> List[str]:
     """Collect measurement data of all matching pods into ``out_dir``.
 
     Returns the names of the collected pods. ``runner`` defaults to
-    ``subprocess.run`` (resolved at call time).
+    ``subprocess.run`` (resolved at call time). ``progress`` is called before
+    each pod with its number (from 1), the number of pods and its name.
     """
     if os.path.exists(os.path.join(out_dir, "lauf.json")):
         raise CollectError("%s enthält schon ein lauf.json; Läufe werden nicht vermischt"
@@ -135,7 +137,9 @@ def collect(namespace: str, selector: str, container: str, out_dir: str,
     metas = [_describe_pod(item, container) for item in items]
     os.makedirs(out_dir, exist_ok=True)
     collected = []  # type: List[str]
-    for meta in metas:
+    for number, meta in enumerate(metas, 1):
+        if progress is not None:
+            progress(number, len(metas), meta["name"])
         beobachtet, inventar, probes = _collect_pod(kc, namespace, container, meta)
         try:
             write_pod(out_dir, meta, beobachtet, inventar, probes)

@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Callable
+from typing import Callable, Optional
 
 from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
@@ -34,13 +34,17 @@ class Busy(Exception):
     """A job is running already."""
 
 
-def start(product, kind: str, work: Callable[[Job], None]) -> Job:
+def start(product, kind: str, work: Callable[[Job], None],
+          prepare: Optional[Callable[[Job], None]] = None) -> Job:
     """Run ``work(job)`` in the background; raises Busy if a job is running.
+
+    ``prepare(job)`` runs at once, in the transaction that creates the job: what
+    it writes exists exactly when the job does.
 
     Not to be called inside a transaction: the thread would not see the job.
     """
     with _starting:
-        job = _create(product, kind)
+        job = _create(product, kind, prepare)
         thread = threading.Thread(target=_run, args=(job.pk, work), daemon=True,
                                   name="job-%d" % job.pk)
         try:
@@ -52,12 +56,15 @@ def start(product, kind: str, work: Callable[[Job], None]) -> Job:
     return job
 
 
-def _create(product, kind: str) -> Job:
+def _create(product, kind: str, prepare: Optional[Callable[[Job], None]]) -> Job:
     """The row of a new job; a second attempt, then Busy."""
     for attempt in (1, 2):
         try:
             with transaction.atomic():
-                return Job.objects.create(product=product, kind=kind)
+                job = Job.objects.create(product=product, kind=kind)
+                if prepare:
+                    prepare(job)
+                return job
         except IntegrityError:
             if attempt == 1:
                 if not any(t.is_alive() for t in _threads):
@@ -105,8 +112,11 @@ def _print_traceback() -> None:
 def _finish(job_id: int, status: str, message: str) -> None:
     for attempt in range(1, _FINISH_ATTEMPTS + 1):
         try:
-            Job.objects.filter(pk=job_id, status=Job.RUNNING).update(
-                status=status, message=message, finished=timezone.now())
+            with transaction.atomic():
+                # a run must not stay running once its job is over
+                Run.objects.filter(job=job_id, status=Run.RUNNING).update(status=Run.FAILED)
+                Job.objects.filter(pk=job_id, status=Job.RUNNING).update(
+                    status=status, message=message, finished=timezone.now())
             return
         except Exception:
             _print_traceback()  # the database is locked or broken

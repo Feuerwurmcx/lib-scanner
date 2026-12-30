@@ -246,7 +246,7 @@ def test_server_serves_locally_and_stops_on_ctrl_c(tmp_path):
         assert "http://127.0.0.1:" in line, line
         base = line[line.index("http://"):].split()[0].rstrip("/")
         status, _, page = _get(base + "/laeufe/?geheim=abc123")
-        assert status == 200 and "Noch keine Läufe" in page
+        assert status == 200 and "Wähle zuerst" in page
         status, headers, css = _get(base + "/static/ui/ui.css")
         assert status == 200 and ".card" in css
         assert headers["Content-Security-Policy"] == CONTENT_SECURITY_POLICY

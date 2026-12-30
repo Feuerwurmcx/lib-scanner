@@ -4,7 +4,7 @@
 <h1>Einstellungen</h1>
 <p class="lead">Wo die Findings herkommen und wo ihre Versionen laufen. Alles bleibt auf diesem Rechner.</p>
 {% include "ui/_job.html" %}
-{% if error %}<div class="card pad error" role="alert">{{ error }}</div>{% endif %}
+{% if error %}<div class="card pad error" role="alert">{{ error }}{% if reopen %} <a href="{% url 'einstellungen' %}">Einstellungen neu öffnen</a>{% endif %}</div>{% endif %}
 
 <div class="forms">
   <form class="card" method="post" action="{% url 'adresse' %}">{% csrf_token %}

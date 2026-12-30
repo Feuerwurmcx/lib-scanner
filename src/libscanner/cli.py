@@ -7,10 +7,9 @@ import sys
 from typing import List, NoReturn, Optional
 
 from libscanner.collect import CollectError, collect
-from libscanner.findings import fetch_findings, filter_by_tags, load_findings_file
-from libscanner.report import build_report, remove_reports, write_reports
+from libscanner.findings import fetch_findings, load_findings_file
+from libscanner.report import DEFAULT_THRESHOLD, remove_reports, report_of, write_reports
 from libscanner.rundir import InvalidRun, load_run
-from libscanner.verdict import judge
 
 EXIT_OK, EXIT_ERROR, EXIT_INVALID_RUN = 0, 1, 2
 
@@ -55,7 +54,8 @@ def _build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--defectdojo-url", metavar="URL")
     rep.add_argument("--product-id", type=int, metavar="N")
     rep.add_argument("--tag", action="append", default=[], metavar="T")
-    rep.add_argument("--coverage-threshold", type=_percent, default=80.0, metavar="ZAHL")
+    rep.add_argument("--coverage-threshold", type=_percent, default=DEFAULT_THRESHOLD,
+                     metavar="ZAHL")
     rep.add_argument("--image-digest", metavar="D")
     col = sub.add_parser("collect", help="Messdaten aus Pods per kubectl exec einsammeln")
     col.add_argument("--namespace", required=True, metavar="N")
@@ -111,10 +111,7 @@ def _report(args: argparse.Namespace) -> int:
             findings = load_findings_file(args.findings)
         else:
             findings = fetch_findings(args.defectdojo_url, token, args.product_id)
-        kept, dropped = filter_by_tags(findings, args.tag)
-        judged = judge(kept, run.inventory, run.events)
-        report = build_report(run, judged, args.coverage, args.coverage_threshold,
-                              args.tag, dropped)
+        report = report_of(run, findings, args.coverage, args.coverage_threshold, args.tag)
         write_reports(report, args.out)
     except (ValueError, OSError, http.client.HTTPException) as exc:
         _err("Fehler: %s" % exc)

@@ -30,7 +30,11 @@ def no_outside_world(request, monkeypatch):
     from libscanner.ui import clients, services
     from libscanner.ui.cluster import ClusterReader
 
+    def no_kubectl(argv, **kwargs):
+        raise AssertionError("a test would run kubectl: %s" % " ".join(argv))
+
     fake = FakeCluster()
+    monkeypatch.setattr(clients, "kubectl_runner", lambda: no_kubectl, raising=False)
     monkeypatch.setattr(clients, "cluster_reader", lambda: ClusterReader("kubectl", fake))
     services.forget_lists()  # products and contexts are kept for a while
     return fake

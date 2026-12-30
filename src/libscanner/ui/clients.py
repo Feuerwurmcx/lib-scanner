@@ -3,6 +3,8 @@
 Call these as ``clients.dojo_client(...)``, so that tests can replace them.
 """
 import os
+import subprocess
+from typing import Callable
 
 from django.conf import settings
 
@@ -25,6 +27,11 @@ def dojo_client(base_url: str, timeout: int = 60) -> DojoClient:
 
 def cluster_reader() -> ClusterReader:
     return ClusterReader(settings.UI_KUBECTL)
+
+
+def kubectl_runner() -> Callable:
+    """What ``collect`` runs kubectl with."""
+    return subprocess.run
 
 
 def scrub(text: str) -> str:

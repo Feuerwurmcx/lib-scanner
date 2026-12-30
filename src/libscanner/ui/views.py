@@ -1,27 +1,124 @@
-"""The pages. All but the start page and the settings are placeholders for now."""
+"""The pages. Findings and history are placeholders for now."""
 import ipaddress
 import urllib.parse
 
 from django.db import transaction
+from django.db.models import Prefetch
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_GET, require_POST, require_safe
 
 from libscanner.kubectl import CollectError
+from libscanner.verdict import VERDICTS
 from libscanner.ui import clients, jobs, services
 from libscanner.ui.dojo import DojoError
-from libscanner.ui.forms import AddressForm, EnvironmentForm, PlainTagForm, TargetFormSet
+from libscanner.ui.forms import (AddressForm, EnvironmentForm, PlainTagForm, ReportForm,
+                                   RunForm, TargetFormSet)
 from libscanner.ui.models import (ClusterTarget, Config, Environment, Job, PlainTag, Product,
-                                  environment_signature)
+                                  Report, Run, environment_signature)
 
-_CHANGED = ("Die Umgebung wurde inzwischen geändert. Lade die Seite neu und trag deine "
-            "Änderung noch einmal ein.")
+# shown with a link to the settings: reloading would only send the POST again
+_CHANGED = ("Die Umgebung wurde inzwischen geändert. Öffne die Einstellungen neu und trag "
+            "deine Änderung noch einmal ein.")
 _SWITCHED = "Das Produkt wurde inzwischen gewechselt. Es wurde nichts gespeichert."
+_BUSY = "Es läuft schon ein Vorgang."
+_VERDICT_NAMES = {"nicht_im_image": "Nicht im Image", "nie_angefasst": "Nie angefasst",
+                  "geladen": "Geladen", "nicht_zuordenbar": "Nicht zuordenbar",
+                  "nur_gelesen": "Nur gelesen"}
+
+
+# --- runs ------------------------------------------------------------------------
+
+def _targets(product):
+    """Every target of every environment of the product."""
+    return list(ClusterTarget.objects.filter(environment__product=product)
+                .select_related("environment__product")
+                .order_by("environment__tag", "pk"))
+
+
+def _valid_runs(product):
+    return list(product.runs.filter(status=Run.VALID).order_by("-pk"))
+
+
+def _target_choices(product, targets):
+    """``(target, selector, container)`` to choose from, with what to prefill."""
+    last = {}
+    for run in product.runs.order_by("pk"):
+        last[run.environment_tag] = (run.selector, run.container)
+    return [(t, *last.get(t.environment.tag, (t.selector, ""))) for t in targets]
+
+
+def _verdicts(report):
+    summary = report.data["zusammenfassung"]
+    return [(v, _VERDICT_NAMES[v], summary[v]) for v in reversed(VERDICTS) if summary[v]]
+
+
+def _runs_page(request, run_form=None, report_form=None, error=""):
+    """The page of the runs; asks neither DefectDojo nor the cluster."""
+    product = Config.load().product
+    context = {"product": product, "error": error,
+               "job": Job.objects.filter(status=Job.RUNNING).first(),
+               "poll": request.method != "POST"}
+    if product:
+        targets = _target_choices(product, _targets(product))
+        valid = _valid_runs(product)
+        if run_form is None:
+            initial = {}
+            if len(targets) == 1:
+                target, selector, container = targets[0]
+                initial = {"target": str(target.pk), "selector": selector,
+                           "container": container}
+            run_form = RunForm(initial=initial)
+        if report_form is None:
+            initial = {"run": str(valid[0].pk), "tag": valid[0].environment_tag} if valid else {}
+            report_form = ReportForm(initial=initial)
+        runs = list(product.runs.order_by("-pk").select_related("job").prefetch_related(
+            Prefetch("reports", Report.objects.order_by("-pk"))))
+        for run in runs:
+            run.shown_reports = [(r, _verdicts(r)) for r in run.reports.all()]
+        context.update(
+            targets=targets, valid_runs=valid, runs=runs, run_form=run_form,
+            report_form=report_form,
+            # a page is reloaded when a job ends; what went wrong must be on it
+            last_job=product.jobs.filter(kind__in=("lauf", "bericht")).order_by("-pk").first())
+    return render(request, "ui/laeufe.html", context)
 
 
 @require_safe
 def laeufe(request):
-    return render(request, "ui/laeufe.html")
+    return _runs_page(request)
+
+
+@require_POST
+def new_run(request):
+    product = Config.load().product
+    if not product:
+        return redirect("laeufe")
+    form = RunForm(request.POST, targets=_targets(product))
+    if not form.is_valid():
+        return _runs_page(request, run_form=form)
+    data = form.cleaned_data
+    try:
+        services.start_run(data["target"], data["selector"], data["container"])
+    except jobs.Busy:
+        return _runs_page(request, run_form=form, error=_BUSY)
+    return redirect("laeufe")
+
+
+@require_POST
+def new_report(request):
+    product = Config.load().product
+    if not product:
+        return redirect("laeufe")
+    form = ReportForm(request.POST, runs=_valid_runs(product), known_tags=product.known_tags)
+    if not form.is_valid():
+        return _runs_page(request, report_form=form)
+    data = form.cleaned_data
+    try:
+        services.start_report(data["run"], data["tag"], data["coverage"], data["image_digest"])
+    except jobs.Busy:
+        return _runs_page(request, report_form=form, error=_BUSY)
+    return redirect("laeufe")
 
 
 def _placeholder(request, title):
@@ -88,7 +185,7 @@ def _environment_forms(prefix, data=None, environment=None, known_tags=(), tag="
 
 
 def _settings_page(request, address_form=None, new=None, changed=None, signatures=None,
-                   error="", product_error=""):
+                   error="", product_error="", reopen=False):
     """The settings page. ``new`` and ``changed`` (pk) carry forms with errors.
 
     ``signatures`` (pk) are those a refused request came with: its forms must not
@@ -103,6 +200,7 @@ def _settings_page(request, address_form=None, new=None, changed=None, signature
         "unencrypted": _unencrypted(config.dojo_url),
         "address_form": address_form or AddressForm(initial={"dojo_url": config.dojo_url}),
         "error": error,
+        "reopen": reopen,
         "products": None,
         "product_error": product_error,
         "job": Job.objects.filter(status=Job.RUNNING).first(),
@@ -276,7 +374,8 @@ def delete_environment(request, pk):
         if not stale:
             environment.delete()
     if stale:
-        return _settings_page(request, error=_CHANGED, signatures={pk: signature})
+        return _settings_page(request, error=_CHANGED, reopen=True,
+                              signatures={pk: signature})
     return redirect("einstellungen")
 
 

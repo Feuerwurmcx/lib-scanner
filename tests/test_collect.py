@@ -338,3 +338,15 @@ def test_invalid_lifecycle_command_raises(tmp_path):
     lifecycle = {"preStop": {"exec": {"command": "sh -c x"}}}
     with pytest.raises(CollectError, match="preStop"):
         run(tmp_path, FakeKubectl(pods=[k8s_pod("web-1", lifecycle=lifecycle)]))
+
+
+def test_progress_is_reported_before_each_pod(tmp_path):
+    k = FakeKubectl(pods=[k8s_pod("a"), k8s_pod("b")])
+    seen = []
+
+    def progress(number, total, name):
+        seen.append((number, total, name, len(k.exec_argvs())))
+
+    assert run(tmp_path, k, progress=progress) == ["a", "b"]
+    assert [s[:3] for s in seen] == [(1, 2, "a"), (2, 2, "b")]
+    assert seen[0][3] == 0 and 0 < seen[1][3] < len(k.exec_argvs())  # before the pod

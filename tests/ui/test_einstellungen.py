@@ -704,8 +704,8 @@ def test_never_loaded_and_no_tags_are_told_apart(client, job_db, dojo):
 
 # --- two tabs ----------------------------------------------------------------------
 
-CHANGED = ("Die Umgebung wurde inzwischen geändert. Lade die Seite neu und trag deine "
-           "Änderung noch einmal ein.")
+CHANGED = ("Die Umgebung wurde inzwischen geändert. Öffne die Einstellungen neu und trag "
+           "deine Änderung noch einmal ein.")
 
 
 def _two_tabs(client):
